@@ -263,12 +263,16 @@ pub fn collect_snapshot(mode: &MonitorMode) -> MonitorSnapshot {
     }
 }
 
+fn task_sort_time(task: &Task) -> Option<i64> {
+    task.started_at.or(task.updated_at)
+}
+
 fn sort_tasks(tasks: &mut [Task]) {
     tasks.sort_by(|a, b| {
         a.status
             .sort_rank()
             .cmp(&b.status.sort_rank())
-            .then_with(|| b.updated_at.cmp(&a.updated_at))
+            .then_with(|| task_sort_time(b).cmp(&task_sort_time(a)))
             .then_with(|| a.title.cmp(&b.title))
             .then_with(|| a.id.cmp(&b.id))
     });
@@ -1682,6 +1686,58 @@ mod tests {
 
         drop(handle);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sorts_tasks_by_status_then_turn_start_time() {
+        let make = |id: &str,
+                    title: &str,
+                    status: Status,
+                    started_at: Option<i64>,
+                    updated_at: Option<i64>| Task {
+            id: id.into(),
+            source: Source::Antigravity,
+            title: title.into(),
+            status,
+            detail: None,
+            started_at,
+            duration_secs: None,
+            updated_at,
+            target: None,
+        };
+
+        let mut tasks = vec![
+            make("w-old", "等待旧", Status::Waiting, Some(100), Some(999)),
+            make("r-old", "进行旧", Status::Running, Some(200), Some(999)),
+            make("r-tie-b", "同秒 B", Status::Running, Some(300), Some(800)),
+            make("r-tie-a", "同秒 A", Status::Running, Some(300), Some(305)),
+            make("r-new", "进行新", Status::Running, Some(400), Some(401)),
+            make(
+                "w-fallback",
+                "等待无开始时间",
+                Status::Waiting,
+                None,
+                Some(250),
+            ),
+            make("w-new", "等待新", Status::Waiting, Some(300), Some(301)),
+            make("r-tie-a2", "同秒 A", Status::Running, Some(300), Some(999)),
+        ];
+
+        sort_tasks(&mut tasks);
+        let ids: Vec<&str> = tasks.iter().map(|t| t.id.as_str()).collect();
+        assert_eq!(
+            ids,
+            vec![
+                "r-new",
+                "r-tie-a",
+                "r-tie-a2",
+                "r-tie-b",
+                "r-old",
+                "w-new",
+                "w-fallback",
+                "w-old",
+            ]
+        );
     }
 
     #[cfg(windows)]

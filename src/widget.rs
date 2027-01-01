@@ -13,6 +13,7 @@ use gpui::{
     AnyElement, Context, FontWeight, Hsla, MouseButton, Window, WindowControlArea, div, prelude::*,
     px, rgb, svg,
 };
+use std::collections::{HashMap, HashSet};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
@@ -33,6 +34,64 @@ struct Notice {
     created_at: Instant,
 }
 
+#[derive(Default)]
+struct PinnedTasks {
+    entries: HashMap<String, u64>,
+    next_seq: u64,
+}
+
+impl PinnedTasks {
+    fn toggle(&mut self, task_id: &str) -> bool {
+        if self.entries.remove(task_id).is_some() {
+            false
+        } else {
+            self.next_seq += 1;
+            self.entries.insert(task_id.to_owned(), self.next_seq);
+            true
+        }
+    }
+
+    fn is_pinned(&self, task_id: &str) -> bool {
+        self.entries.contains_key(task_id)
+    }
+
+    fn prune(&mut self, snapshot: &MonitorSnapshot) {
+        if self.entries.is_empty() {
+            return;
+        }
+        let Ok(tasks) = &snapshot.tasks else {
+            return;
+        };
+        let present: HashSet<&str> = tasks.iter().map(|t| t.id.as_str()).collect();
+        self.entries.retain(|id, _| {
+            if present.contains(id.as_str()) {
+                return true;
+            }
+            snapshot.mode == MonitorMode::Live
+                && ((id.starts_with("antigravity:") && !snapshot.antigravity_connected)
+                    || (id.starts_with("chatgpt:") && !snapshot.chatgpt_connected))
+        });
+    }
+
+    fn ordered_filtered<'a>(&self, tasks: &'a [Task], filter: Option<Status>) -> Vec<&'a Task> {
+        let mut filtered: Vec<&'a Task> = tasks
+            .iter()
+            .filter(|t| filter.is_none_or(|s| s == t.status))
+            .collect();
+        if !self.entries.is_empty() {
+            filtered.sort_by(
+                |a, b| match (self.entries.get(&a.id), self.entries.get(&b.id)) {
+                    (Some(sa), Some(sb)) => sb.cmp(sa),
+                    (Some(_), None) => std::cmp::Ordering::Less,
+                    (None, Some(_)) => std::cmp::Ordering::Greater,
+                    (None, None) => std::cmp::Ordering::Equal,
+                },
+            );
+        }
+        filtered
+    }
+}
+
 pub struct Orbit {
     snapshot: MonitorSnapshot,
     monitor: MonitorHandle,
@@ -43,6 +102,7 @@ pub struct Orbit {
     settings: AppSettings,
     page: Page,
     filter: Option<Status>,
+    pinned_tasks: PinnedTasks,
     notice: Option<Notice>,
     now_epoch: i64,
     chrome_synced: bool,
@@ -177,6 +237,7 @@ impl Orbit {
                         while let Ok(next) = board.monitor.rx.try_recv() {
                             board.now_epoch = next.updated_at_epoch;
                             board.snapshot = next;
+                            board.pinned_tasks.prune(&board.snapshot);
                             changed = true;
                         }
 
@@ -260,6 +321,7 @@ impl Orbit {
             settings,
             page: Page::Tasks,
             filter: None,
+            pinned_tasks: PinnedTasks::default(),
             notice: None,
             now_epoch,
             chrome_synced: false,
@@ -393,6 +455,16 @@ impl Orbit {
             "已钉在桌面最前"
         } else {
             "已取消桌面置顶"
+        };
+        self.set_notice(Ok(msg.to_owned()));
+    }
+
+    fn toggle_task_pin(&mut self, task_id: String) {
+        let pinned = self.pinned_tasks.toggle(&task_id);
+        let msg = if pinned {
+            "已临时置顶 · 移出列表或重启后自动取消"
+        } else {
+            "已取消任务置顶"
         };
         self.set_notice(Ok(msg.to_owned()));
     }
@@ -1214,14 +1286,10 @@ impl Orbit {
                 cx,
             ));
 
-        let filtered: Vec<(usize, &Task)> = tasks
-            .iter()
-            .enumerate()
-            .filter(|(_, t)| self.filter.is_none_or(|s| s == t.status))
-            .collect();
+        let filtered = self.pinned_tasks.ordered_filtered(tasks, self.filter);
         let filtered_total = filtered.len();
         let limit = self.settings.max_visible_tasks.unwrap_or(usize::MAX);
-        let visible: Vec<(usize, &Task)> = filtered.into_iter().take(limit).collect();
+        let visible: Vec<&Task> = filtered.into_iter().take(limit).collect();
         let shown_count = visible.len();
 
         let list_header = div()
@@ -1307,7 +1375,7 @@ impl Orbit {
                     ),
             );
         } else {
-            for (i, item) in visible {
+            for (i, item) in visible.into_iter().enumerate() {
                 list = list.child(self.render_task_row(i, item, p, cx));
             }
             if shown_count < filtered_total {
@@ -1513,17 +1581,20 @@ impl Orbit {
             .child(div().size(px(5.0)).rounded_full().bg(status_fg))
             .child(item.status.label());
 
-        let mut row = div()
-            .id(index)
-            .flex_none()
+        let is_pinned = self.pinned_tasks.is_pinned(&item.id);
+        let locked = self.settings.screen_locked;
+
+        let mut main_area = div()
+            .id(("task-open", index))
+            .flex_1()
+            .min_w_0()
             .flex()
             .items_center()
-            .px(px(10.0))
+            .pl(px(10.0))
+            .pr(px(if locked && !is_pinned { 10.0 } else { 4.0 }))
             .py(px(9.0))
             .gap(px(10.0))
             .rounded(px(5.0))
-            .border_1()
-            .border_color(Hsla::transparent_black())
             .child(
                 div()
                     .w(px(3.0))
@@ -1559,9 +1630,8 @@ impl Orbit {
             .child(status_pill);
 
         if let Some(target) = item.target.clone() {
-            row = row
+            main_area = main_area
                 .cursor_pointer()
-                .hover(move |s| s.bg(p.hover_strong).border_color(p.stroke))
                 .active(move |s| s.bg(p.press))
                 .on_click(cx.listener(move |board, _, _, cx| {
                     let res = navigator::open_target(&target);
@@ -1569,8 +1639,76 @@ impl Orbit {
                     cx.notify();
                 }))
                 .child(icon("icons/arrow-up-right.svg", 13.0, p.ink_3));
+        }
+
+        let mut row = div()
+            .id(("task-row", index))
+            .flex_none()
+            .flex()
+            .items_center()
+            .rounded(px(5.0))
+            .border_1();
+
+        if is_pinned {
+            row = row
+                .bg(p.accent.opacity(0.08))
+                .border_color(p.accent.opacity(0.32))
+                .hover(move |s| s.bg(p.accent.opacity(0.14)));
+        } else if item.target.is_some() {
+            row = row
+                .border_color(Hsla::transparent_black())
+                .hover(move |s| s.bg(p.hover_strong).border_color(p.stroke));
         } else {
-            row = row.hover(move |s| s.bg(p.hover));
+            row = row
+                .border_color(Hsla::transparent_black())
+                .hover(move |s| s.bg(p.hover));
+        }
+
+        row = row.child(main_area);
+
+        if !locked {
+            let task_id = item.id.clone();
+            let mut pin_btn = div()
+                .id(("task-pin", index))
+                .flex_shrink_0()
+                .mr(px(6.0))
+                .w(px(24.0))
+                .h(px(24.0))
+                .rounded(px(4.0))
+                .flex()
+                .items_center()
+                .justify_center()
+                .cursor_pointer()
+                .active(move |s| s.bg(p.press))
+                .on_click(cx.listener(move |board, _, _, cx| {
+                    board.toggle_task_pin(task_id.clone());
+                    cx.notify();
+                }));
+
+            if is_pinned {
+                pin_btn = pin_btn
+                    .bg(p.accent_tint)
+                    .hover(move |s| s.bg(p.accent.opacity(0.22)))
+                    .child(icon("icons/pin-filled.svg", 12.0, p.accent));
+            } else {
+                pin_btn = pin_btn.hover(move |s| s.bg(p.control_hover)).child(icon(
+                    "icons/pin.svg",
+                    12.0,
+                    p.ink_3,
+                ));
+            }
+
+            row = row.child(pin_btn);
+        } else if is_pinned {
+            row = row.child(
+                div()
+                    .flex_shrink_0()
+                    .mr(px(8.0))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(icon("icons/pin-filled.svg", 12.0, p.accent)),
+            );
         }
 
         row.into_any_element()
@@ -2588,5 +2726,125 @@ impl Render for Orbit {
             .child(self.render_page_bar(p, tasks, cx))
             .child(body)
             .child(self.render_status_bar(p, cx))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_task(id: &str, status: Status) -> Task {
+        Task {
+            id: id.to_owned(),
+            source: Source::Antigravity,
+            title: id.to_owned(),
+            status,
+            detail: None,
+            started_at: Some(100),
+            duration_secs: None,
+            updated_at: Some(200),
+            target: None,
+        }
+    }
+
+    fn sample_snapshot(
+        mode: MonitorMode,
+        tasks: Result<Vec<Task>, String>,
+        antigravity_connected: bool,
+        chatgpt_connected: bool,
+    ) -> MonitorSnapshot {
+        MonitorSnapshot {
+            mode,
+            tasks,
+            antigravity_connected,
+            chatgpt_connected,
+            updated_at_epoch: 200,
+            updated_at_label: "00:00:00".to_owned(),
+        }
+    }
+
+    #[test]
+    fn pinned_tasks_move_to_top_and_preserve_unpinned_order() {
+        let tasks = vec![
+            sample_task("r1", Status::Running),
+            sample_task("r2", Status::Running),
+            sample_task("w1", Status::Waiting),
+            sample_task("w2", Status::Waiting),
+        ];
+
+        let mut pinned = PinnedTasks::default();
+        assert!(pinned.toggle("w1"));
+        let ids: Vec<&str> = pinned
+            .ordered_filtered(&tasks, None)
+            .into_iter()
+            .map(|t| t.id.as_str())
+            .collect();
+        assert_eq!(ids, vec!["w1", "r1", "r2", "w2"]);
+
+        assert!(pinned.toggle("r2"));
+        let ids: Vec<&str> = pinned
+            .ordered_filtered(&tasks, None)
+            .into_iter()
+            .map(|t| t.id.as_str())
+            .collect();
+        assert_eq!(ids, vec!["r2", "w1", "r1", "w2"]);
+
+        // Status filter still applies cleanly.
+        let waiting_ids: Vec<&str> = pinned
+            .ordered_filtered(&tasks, Some(Status::Waiting))
+            .into_iter()
+            .map(|t| t.id.as_str())
+            .collect();
+        assert_eq!(waiting_ids, vec!["w1", "w2"]);
+
+        // Toggling again unpins and restores original order.
+        assert!(!pinned.toggle("r2"));
+        assert!(!pinned.toggle("w1"));
+        let ids: Vec<&str> = pinned
+            .ordered_filtered(&tasks, None)
+            .into_iter()
+            .map(|t| t.id.as_str())
+            .collect();
+        assert_eq!(ids, vec!["r1", "r2", "w1", "w2"]);
+    }
+
+    #[test]
+    fn pinned_tasks_auto_expire_when_removed_from_snapshot() {
+        let mut pinned = PinnedTasks::default();
+        pinned.toggle("antigravity:a1");
+        pinned.toggle("chatgpt:c1");
+        pinned.toggle("antigravity:a2");
+
+        // Transient snapshot errors must not drop pins.
+        pinned.prune(&sample_snapshot(
+            MonitorMode::Live,
+            Err("read failed".to_owned()),
+            true,
+            true,
+        ));
+        assert!(pinned.is_pinned("antigravity:a1"));
+        assert!(pinned.is_pinned("chatgpt:c1"));
+        assert!(pinned.is_pinned("antigravity:a2"));
+
+        // Disconnected source keeps its pins, while missing task on connected source is pruned.
+        pinned.prune(&sample_snapshot(
+            MonitorMode::Live,
+            Ok(vec![sample_task("antigravity:a1", Status::Running)]),
+            true,
+            false,
+        ));
+        assert!(pinned.is_pinned("antigravity:a1"));
+        assert!(pinned.is_pinned("chatgpt:c1"));
+        assert!(!pinned.is_pinned("antigravity:a2"));
+
+        // Once the source reconnects and the task is still absent, its pin expires.
+        pinned.prune(&sample_snapshot(
+            MonitorMode::Live,
+            Ok(vec![sample_task("antigravity:a1", Status::Running)]),
+            true,
+            true,
+        ));
+        assert!(pinned.is_pinned("antigravity:a1"));
+        assert!(!pinned.is_pinned("chatgpt:c1"));
     }
 }
