@@ -1,0 +1,5 @@
+[
+  {"source":"ChatGPT", "title":"整理产品评审记录", "status":"running"},
+  {"source":"Antigravity", "title":"检查构建日志", "status":"running"},
+  {"source":"ChatGPT", "title":"确认周报大纲", "status":"waiting"}
+]

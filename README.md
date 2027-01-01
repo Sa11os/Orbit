@@ -1,0 +1,62 @@
+# Orbit
+
+Orbit（星轨）是一个基于 Rust 2024 和 GPUI 的 Windows AI 任务桌面组件，支持自动发现 **Antigravity** 和 **ChatGPT** 桌面端的真实任务、实时同步状态，并一键跳转到原生应用内的对应会话。
+
+## 启动
+
+使用 Windows x64、Rust 稳定版 MSVC 工具链、Visual Studio C++ 生成工具和 Windows SDK。在仓库根目录运行以下命令，默认进入**实时监控**模式：
+
+```powershell
+cargo run --locked
+```
+
+如需离线查看内置示例，可传入 `--demo`：
+
+```powershell
+cargo run --locked -- --demo
+```
+
+## 实时监控与原生会话跳转
+
+- **Antigravity**：只读监听 `%USERPROFILE%\.gemini\antigravity\conversation_summaries.db`、`annotations\*.pbtxt` 与运行日志，自动识别运行中的会话（`进行中`）、等待回复或完成后尚未查看的会话（`待确认`）。点击任务卡片时，优先激活对应标题的 Antigravity 窗口，否则通过原生 `antigravity://` 协议唤起并跳转。
+- **ChatGPT（桌面端）**：只读监听 `%USERPROFILE%\.codex\sqlite\codex.db`、`state_5.sqlite` 与会话 rollout 日志，自动识别进行中的本地/云端对话（`进行中`）、等待审批/输入或未读完成的会话（`待确认`）。点击任务卡片时通过原生 `codex://threads/<id>` 协议直接定位到桌面端会话（未注册协议时回退到 HTTPS 会话页或激活窗口）。
+- **实时状态更新**：后台通过 Windows `ReadDirectoryChangesW` 文件系统事件防抖监听数据变更，并配合 2 秒心跳兜底刷新，右上角亦提供手动「刷新」入口。
+
+## 监听自定义本地文件
+
+如需使用自定义任务清单，可复制示例文件后作为参数传入。仓库已忽略根目录的 `tasks.local.json`，请将私人会话链接保存在该文件中：
+
+```powershell
+Copy-Item -LiteralPath .\example.json -Destination .\tasks.local.json -Confirm
+cargo run --locked -- .\tasks.local.json
+```
+
+Orbit 会自动监听该 UTF-8 JSON 文件的保存变更并实时刷新列表。每个数组元素表示一个任务：
+
+```json
+[
+  {
+    "source": "ChatGPT",
+    "title": "整理产品评审记录",
+    "status": "running",
+    "url": "https://example.org/conversation/123"
+  },
+  {
+    "source": "Antigravity",
+    "title": "确认修改方案",
+    "status": "waiting",
+    "conversation_id": "1a3ffb31-89b4-41aa-b4fc-7399e2acc2b1"
+  }
+]
+```
+
+- `source` 可选 `ChatGPT` 或 `Antigravity`。
+- `status` 可选 `running`（进行中）或 `waiting`（待确认）。
+- `url` 支持 `https://`、`codex://` 或 `antigravity://` 链接；也可通过 `thread_id` / `conversation_id`（可选 `host_id`）直接指向原生应用会话。
+
+## 开发检查
+
+```powershell
+cargo fmt --check
+cargo test --locked
+```
