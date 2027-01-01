@@ -7,6 +7,7 @@ mod settings;
 mod sqlite;
 mod task;
 mod theme;
+mod tray;
 mod update;
 mod widget;
 mod window_win;
@@ -21,16 +22,23 @@ use settings::AppSettings;
 use std::path::PathBuf;
 use widget::Orbit;
 
-fn parse_mode() -> MonitorMode {
-    match std::env::args_os().nth(1) {
-        None => MonitorMode::Live,
-        Some(arg) if arg == "--demo" => MonitorMode::Demo,
-        Some(arg) => MonitorMode::File(PathBuf::from(arg)),
+fn parse_args() -> (MonitorMode, bool) {
+    let mut mode = MonitorMode::Live;
+    let mut silent = false;
+    for arg in std::env::args_os().skip(1) {
+        if arg == "--silent" {
+            silent = true;
+        } else if arg == "--demo" {
+            mode = MonitorMode::Demo;
+        } else if !arg.to_string_lossy().starts_with("--") {
+            mode = MonitorMode::File(PathBuf::from(arg));
+        }
     }
+    (mode, silent)
 }
 
 fn main() {
-    let mode = parse_mode();
+    let (mode, silent) = parse_args();
     let initial_settings = AppSettings::load();
 
     Application::new()
@@ -55,11 +63,17 @@ fn main() {
                     window_bounds: Some(WindowBounds::Windowed(bounds)),
                     window_min_size: Some(size(px(360.), px(340.))),
                     window_background: WindowBackgroundAppearance::Transparent,
+                    show: !silent,
+                    focus: !silent,
                     ..Default::default()
                 },
-                move |_, cx| cx.new(|cx| Orbit::new(mode.clone(), settings.clone(), cx)),
+                move |window, cx| {
+                    cx.new(|cx| Orbit::new(mode.clone(), settings.clone(), silent, window, cx))
+                },
             )
             .expect("创建 Orbit 窗口失败");
-            cx.activate(true);
+            if !silent {
+                cx.activate(true);
+            }
         });
 }

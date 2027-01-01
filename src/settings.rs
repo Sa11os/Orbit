@@ -48,6 +48,10 @@ pub struct AppSettings {
     pub show_task_duration: bool,
     /// Whether to automatically check GitHub Releases for updates on startup and daily.
     pub auto_check_updates: bool,
+    /// Hide Orbit to the system tray instead of exiting when closing the window.
+    pub close_to_tray: bool,
+    /// Hide Orbit's button from the Windows taskbar so it lives solely in the system tray.
+    pub hide_from_taskbar: bool,
     /// Color theme preference.
     pub theme: ThemePreference,
 }
@@ -63,6 +67,8 @@ impl Default for AppSettings {
             max_visible_tasks: Some(DEFAULT_VISIBLE_TASKS),
             show_task_duration: true,
             auto_check_updates: true,
+            close_to_tray: true,
+            hide_from_taskbar: true,
             theme: ThemePreference::Dark,
         }
     }
@@ -170,6 +176,8 @@ mod tests {
             max_visible_tasks: Some(5),
             show_task_duration: false,
             auto_check_updates: false,
+            close_to_tray: false,
+            hide_from_taskbar: false,
             theme: ThemePreference::Light,
         };
         expected.save_to(&path).unwrap();

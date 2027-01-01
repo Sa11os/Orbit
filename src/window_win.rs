@@ -35,6 +35,8 @@ mod imp {
 
     const WS_EX_TOPMOST: isize = 0x0000_0008;
     const WS_EX_TRANSPARENT: isize = 0x0000_0020;
+    const WS_EX_TOOLWINDOW: isize = 0x0000_0080;
+    const WS_EX_APPWINDOW: isize = 0x0004_0000;
     const WS_EX_LAYERED: isize = 0x0008_0000;
 
     const SWP_NOSIZE: u32 = 0x0001;
@@ -45,16 +47,22 @@ mod imp {
     const SWP_SHOWWINDOW: u32 = 0x0040;
     const SWP_HIDEWINDOW: u32 = 0x0080;
 
+    const SW_HIDE: i32 = 0;
     const SW_SHOWNOACTIVATE: i32 = 4;
+    const SW_SHOW: i32 = 5;
     const SW_RESTORE: i32 = 9;
 
     const WM_SIZE: u32 = 0x0005;
     const WM_SHOWWINDOW: u32 = 0x0018;
     const WM_WINDOWPOSCHANGING: u32 = 0x0046;
+    const WM_SETICON: u32 = 0x0080;
     const WM_NCDESTROY: u32 = 0x0082;
     const WM_NCHITTEST: u32 = 0x0084;
     const WM_SYSCOMMAND: u32 = 0x0112;
     const WM_HOTKEY: u32 = 0x0312;
+
+    const ICON_SMALL: usize = 0;
+    const ICON_BIG: usize = 1;
 
     const SIZE_MINIMIZED: usize = 1;
     const HTCLIENT: isize = 1;
@@ -157,6 +165,10 @@ mod imp {
         fn IsWindowVisible(hwnd: Hwnd) -> i32;
         fn IsIconic(hwnd: Hwnd) -> i32;
         fn ShowWindow(hwnd: Hwnd, n_cmd_show: i32) -> i32;
+        fn BringWindowToTop(hwnd: Hwnd) -> i32;
+        fn SetForegroundWindow(hwnd: Hwnd) -> i32;
+        fn SendMessageW(hwnd: Hwnd, msg: u32, w_param: usize, l_param: isize) -> isize;
+        fn DestroyIcon(h_icon: *mut c_void) -> i32;
         fn SetWindowPos(
             hwnd: Hwnd,
             hwnd_insert_after: Hwnd,
@@ -222,6 +234,7 @@ mod imp {
         added_layered_style: bool,
         click_through_active: bool,
         last_fg_hwnd: usize,
+        window_icon: usize,
     }
 
     static RUNTIME: Mutex<WindowRuntime> = Mutex::new(WindowRuntime {
@@ -234,9 +247,11 @@ mod imp {
         added_layered_style: false,
         click_through_active: false,
         last_fg_hwnd: 0,
+        window_icon: 0,
     });
 
     static SCREEN_LOCKED: AtomicBool = AtomicBool::new(false);
+    static HIDDEN_TO_TRAY: AtomicBool = AtomicBool::new(false);
     static CLICK_THROUGH_ENABLED: AtomicBool = AtomicBool::new(true);
     static INTERNAL_POS_UPDATE: AtomicBool = AtomicBool::new(false);
     static HOTKEY_TOGGLE_PENDING: AtomicBool = AtomicBool::new(false);
@@ -314,7 +329,10 @@ mod imp {
     }
 
     fn force_topmost_visible(hwnd: Hwnd) {
-        if hwnd.is_null() || unsafe { IsWindow(hwnd) } == 0 {
+        if HIDDEN_TO_TRAY.load(Ordering::Acquire)
+            || hwnd.is_null()
+            || unsafe { IsWindow(hwnd) } == 0
+        {
             return;
         }
         INTERNAL_POS_UPDATE.store(true, Ordering::SeqCst);
@@ -347,7 +365,7 @@ mod imp {
         _event_thread: u32,
         _event_time: u32,
     ) {
-        if !SCREEN_LOCKED.load(Ordering::Acquire) {
+        if !SCREEN_LOCKED.load(Ordering::Acquire) || HIDDEN_TO_TRAY.load(Ordering::Acquire) {
             return;
         }
         let target = tracked_hwnd();
@@ -397,6 +415,7 @@ mod imp {
             }
             WM_WINDOWPOSCHANGING
                 if SCREEN_LOCKED.load(Ordering::Acquire)
+                    && !HIDDEN_TO_TRAY.load(Ordering::Acquire)
                     && !INTERNAL_POS_UPDATE.load(Ordering::Acquire) =>
             {
                 if lparam != 0 {
@@ -408,11 +427,20 @@ mod imp {
                     }
                 }
             }
-            WM_SIZE if SCREEN_LOCKED.load(Ordering::Acquire) && wparam == SIZE_MINIMIZED => {
+            WM_SIZE
+                if SCREEN_LOCKED.load(Ordering::Acquire)
+                    && !HIDDEN_TO_TRAY.load(Ordering::Acquire)
+                    && wparam == SIZE_MINIMIZED =>
+            {
                 force_topmost_visible(hwnd);
                 return 0;
             }
-            WM_SHOWWINDOW if SCREEN_LOCKED.load(Ordering::Acquire) && wparam == 0 => {
+            WM_SHOWWINDOW
+                if SCREEN_LOCKED.load(Ordering::Acquire)
+                    && !HIDDEN_TO_TRAY.load(Ordering::Acquire)
+                    && !INTERNAL_POS_UPDATE.load(Ordering::Acquire)
+                    && wparam == 0 =>
+            {
                 force_topmost_visible(hwnd);
                 return 0;
             }
@@ -441,6 +469,10 @@ mod imp {
             if rt.hooks_installed {
                 unsafe { RemoveWindowSubclass(hwnd, orbit_subclass_proc, SUBCLASS_ID) };
                 rt.hooks_installed = false;
+            }
+            if rt.window_icon != 0 {
+                unsafe { DestroyIcon(rt.window_icon as *mut c_void) };
+                rt.window_icon = 0;
             }
             rt.hwnd = 0;
         }
@@ -616,6 +648,11 @@ mod imp {
         } else {
             HWND_NOTOPMOST
         };
+        let show_flag = if locked && !HIDDEN_TO_TRAY.load(Ordering::Acquire) {
+            SWP_SHOWWINDOW
+        } else {
+            0
+        };
         INTERNAL_POS_UPDATE.store(true, Ordering::SeqCst);
         let ok = unsafe {
             SetWindowPos(
@@ -625,15 +662,118 @@ mod imp {
                 0,
                 0,
                 0,
-                SWP_NOMOVE
-                    | SWP_NOSIZE
-                    | SWP_NOACTIVATE
-                    | SWP_FRAMECHANGED
-                    | if locked { SWP_SHOWWINDOW } else { 0 },
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED | show_flag,
             ) != 0
         };
         INTERNAL_POS_UPDATE.store(false, Ordering::SeqCst);
         ok
+    }
+
+    pub fn set_window_icon(hicon: *mut c_void) {
+        if hicon.is_null() {
+            return;
+        }
+        let hwnd = tracked_hwnd();
+        if hwnd.is_null() {
+            unsafe { DestroyIcon(hicon) };
+            return;
+        }
+        let mut old_icon = 0usize;
+        if let Ok(mut rt) = RUNTIME.lock() {
+            if rt.window_icon == hicon as usize {
+                return;
+            }
+            old_icon = rt.window_icon;
+            rt.window_icon = hicon as usize;
+        }
+        unsafe {
+            SendMessageW(hwnd, WM_SETICON, ICON_BIG, hicon as isize);
+            SendMessageW(hwnd, WM_SETICON, ICON_SMALL, hicon as isize);
+            if old_icon != 0 {
+                DestroyIcon(old_icon as *mut c_void);
+            }
+        }
+    }
+
+    pub fn set_hide_from_taskbar(hide: bool) {
+        let hwnd = tracked_hwnd();
+        if hwnd.is_null() {
+            return;
+        }
+        let ex = unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) };
+        let next = if hide {
+            (ex | WS_EX_TOOLWINDOW) & !WS_EX_APPWINDOW
+        } else {
+            (ex | WS_EX_APPWINDOW) & !WS_EX_TOOLWINDOW
+        };
+        if next == ex {
+            return;
+        }
+        let was_visible =
+            !HIDDEN_TO_TRAY.load(Ordering::Acquire) && unsafe { IsWindowVisible(hwnd) != 0 };
+        let insert_after = if SCREEN_LOCKED.load(Ordering::Acquire) || (ex & WS_EX_TOPMOST) != 0 {
+            HWND_TOPMOST
+        } else {
+            HWND_NOTOPMOST
+        };
+        INTERNAL_POS_UPDATE.store(true, Ordering::SeqCst);
+        unsafe {
+            if was_visible {
+                ShowWindow(hwnd, SW_HIDE);
+            }
+            SetWindowLongPtrW(hwnd, GWL_EXSTYLE, next);
+            if was_visible {
+                ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+                SetWindowPos(
+                    hwnd,
+                    insert_after,
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+                );
+            }
+        }
+        INTERNAL_POS_UPDATE.store(false, Ordering::SeqCst);
+    }
+
+    pub fn mark_started_hidden() {
+        HIDDEN_TO_TRAY.store(true, Ordering::Release);
+    }
+
+    pub fn hide_window_to_tray() {
+        HIDDEN_TO_TRAY.store(true, Ordering::Release);
+        let hwnd = tracked_hwnd();
+        if hwnd.is_null() {
+            return;
+        }
+        set_click_through_raw(hwnd, false);
+        INTERNAL_POS_UPDATE.store(true, Ordering::SeqCst);
+        unsafe {
+            ShowWindow(hwnd, SW_HIDE);
+        }
+        INTERNAL_POS_UPDATE.store(false, Ordering::SeqCst);
+    }
+
+    pub fn show_window_from_tray(locked: bool, always_on_top: bool, click_through: bool) {
+        HIDDEN_TO_TRAY.store(false, Ordering::Release);
+        let hwnd = tracked_hwnd();
+        if hwnd.is_null() {
+            return;
+        }
+        INTERNAL_POS_UPDATE.store(true, Ordering::SeqCst);
+        unsafe {
+            if IsIconic(hwnd) != 0 {
+                ShowWindow(hwnd, SW_RESTORE);
+            } else {
+                ShowWindow(hwnd, SW_SHOW);
+            }
+            BringWindowToTop(hwnd);
+            SetForegroundWindow(hwnd);
+        }
+        INTERNAL_POS_UPDATE.store(false, Ordering::SeqCst);
+        apply_lock_mode(locked, always_on_top, click_through);
     }
 
     pub fn get_window_position() -> Option<(i32, i32)> {
@@ -683,7 +823,7 @@ mod imp {
 
     pub fn poll_lock_controls(unlock_zone_w_px: f32, unlock_zone_h_px: f32) -> LockPollResult {
         let hotkey_toggled = HOTKEY_TOGGLE_PENDING.swap(false, Ordering::AcqRel);
-        if !SCREEN_LOCKED.load(Ordering::Acquire) {
+        if !SCREEN_LOCKED.load(Ordering::Acquire) || HIDDEN_TO_TRAY.load(Ordering::Acquire) {
             return LockPollResult {
                 hotkey_toggled,
                 cursor_in_unlock_zone: false,
@@ -813,6 +953,16 @@ mod imp {
         false
     }
 
+    pub fn set_window_icon(_hicon: *mut std::ffi::c_void) {}
+
+    pub fn set_hide_from_taskbar(_hide: bool) {}
+
+    pub fn mark_started_hidden() {}
+
+    pub fn hide_window_to_tray() {}
+
+    pub fn show_window_from_tray(_locked: bool, _always_on_top: bool, _click_through: bool) {}
+
     pub fn get_window_position() -> Option<(i32, i32)> {
         None
     }
@@ -832,7 +982,9 @@ mod imp {
 
 pub use imp::{
     apply_lock_mode, apply_window_chrome, ensure_hooks_installed, get_window_position,
-    poll_lock_controls, restore_window_position, set_always_on_top, system_uses_dark_theme,
+    hide_window_to_tray, mark_started_hidden, poll_lock_controls, restore_window_position,
+    set_always_on_top, set_hide_from_taskbar, set_window_icon, show_window_from_tray,
+    system_uses_dark_theme,
 };
 
 #[allow(dead_code)]

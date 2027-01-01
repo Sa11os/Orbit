@@ -6,12 +6,14 @@ use crate::settings::{
 };
 use crate::task::{self, Source, Status, Task};
 use crate::theme::Palette;
+use crate::tray::{self, TrayAction, TrayIcon, TrayStatus};
 use crate::update::{self, UpdateManager, UpdateSchedule, UpdateState, UpdateStatus};
 use crate::window_win;
 use gpui::{
     AnyElement, Context, FontWeight, Hsla, MouseButton, Window, WindowControlArea, div, prelude::*,
     px, rgb, svg,
 };
+use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 const CAPTION_BTN_WIDTH: f32 = 44.0;
@@ -45,10 +47,21 @@ pub struct Orbit {
     now_epoch: i64,
     chrome_synced: bool,
     unlock_hovered: bool,
+    tray: Option<TrayIcon>,
+    tray_rx: mpsc::Receiver<TrayAction>,
+    hidden_to_tray: bool,
+    force_quit: bool,
+    last_tray_status: TrayStatus,
 }
 
 impl Orbit {
-    pub fn new(mode: MonitorMode, settings: AppSettings, cx: &mut Context<Self>) -> Self {
+    pub fn new(
+        mode: MonitorMode,
+        settings: AppSettings,
+        silent: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let (snapshot, monitor) = monitor::start(mode);
         let now_epoch = snapshot.updated_at_epoch;
         let updater_root = settings::app_data_dir().unwrap_or_else(std::env::temp_dir);
@@ -56,12 +69,34 @@ impl Orbit {
         let mut update_schedule = UpdateSchedule::default();
         update_schedule.set_enabled(settings.auto_check_updates, Instant::now(), true);
 
+        let (tray_tx, tray_rx) = mpsc::channel();
+        let tray = TrayIcon::spawn(tray_tx);
+        let hidden_to_tray = silent && tray.is_some();
+        if hidden_to_tray {
+            window_win::mark_started_hidden();
+        }
+
+        let weak_close = cx.weak_entity();
+        window.on_window_should_close(cx, move |_, cx| {
+            weak_close
+                .update(cx, |board, cx| {
+                    if !board.force_quit && board.settings.close_to_tray && board.tray.is_some() {
+                        board.hide_to_tray();
+                        cx.notify();
+                        false
+                    } else {
+                        true
+                    }
+                })
+                .unwrap_or(true)
+        });
+
         cx.spawn(async move |this, cx| {
             let mut last_clock_tick = Instant::now();
             loop {
                 let poll_ms = this
                     .read_with(cx, |board, _| {
-                        if board.settings.screen_locked {
+                        if board.settings.screen_locked && !board.hidden_to_tray {
                             50
                         } else {
                             150
@@ -76,9 +111,61 @@ impl Orbit {
                     .update(cx, |board, cx| {
                         let mut changed = false;
 
+                        while let Ok(action) = board.tray_rx.try_recv() {
+                            match action {
+                                TrayAction::ToggleShow => {
+                                    if board.hidden_to_tray {
+                                        board.show_from_tray();
+                                    } else if board.settings.close_to_tray {
+                                        board.hide_to_tray();
+                                    } else {
+                                        board.show_from_tray();
+                                    }
+                                    changed = true;
+                                }
+                                TrayAction::Show => {
+                                    board.show_from_tray();
+                                    changed = true;
+                                }
+                                TrayAction::Hide => {
+                                    board.hide_to_tray();
+                                    changed = true;
+                                }
+                                TrayAction::ToggleLock => {
+                                    if board.hidden_to_tray {
+                                        board.show_from_tray();
+                                    }
+                                    board.toggle_screen_lock();
+                                    changed = true;
+                                }
+                                TrayAction::TogglePin => {
+                                    board.toggle_pin();
+                                    changed = true;
+                                }
+                                TrayAction::CheckUpdates => {
+                                    board.show_from_tray();
+                                    board.page = Page::Settings;
+                                    board.check_for_updates();
+                                    changed = true;
+                                }
+                                TrayAction::ShowUpdate => {
+                                    board.show_from_tray();
+                                    board.page = Page::Settings;
+                                    changed = true;
+                                }
+                                TrayAction::Quit => {
+                                    board.quit_app(cx);
+                                    return;
+                                }
+                            }
+                        }
+
                         let lock_poll =
                             window_win::poll_lock_controls(UNLOCK_ZONE_WIDTH, UNLOCK_ZONE_HEIGHT);
                         if lock_poll.hotkey_toggled {
+                            if board.hidden_to_tray {
+                                board.show_from_tray();
+                            }
                             board.toggle_screen_lock();
                             changed = true;
                         }
@@ -104,6 +191,11 @@ impl Orbit {
                                 {
                                     board.dismissed_update_version = None;
                                 }
+                                if board.hidden_to_tray
+                                    && let Some(tray) = &board.tray
+                                {
+                                    tray.notify_update(&rel.version);
+                                }
                                 board.set_notice(Ok(format!("发现新版本 v{}", rel.version)));
                             }
                             changed = true;
@@ -125,7 +217,10 @@ impl Orbit {
                             .tasks
                             .as_ref()
                             .is_ok_and(|t| t.iter().any(|item| item.status == Status::Running));
-                        let tick_interval = if has_running && board.settings.show_task_duration {
+                        let tick_interval = if has_running
+                            && board.settings.show_task_duration
+                            && !board.hidden_to_tray
+                        {
                             Duration::from_secs(1)
                         } else {
                             Duration::from_secs(15)
@@ -140,6 +235,8 @@ impl Orbit {
                             }
                         }
 
+                        board.sync_tray_status();
+
                         if changed {
                             cx.notify();
                         }
@@ -153,7 +250,7 @@ impl Orbit {
         })
         .detach();
 
-        Self {
+        let mut board = Self {
             snapshot,
             monitor,
             updater,
@@ -167,7 +264,18 @@ impl Orbit {
             now_epoch,
             chrome_synced: false,
             unlock_hovered: false,
+            tray,
+            tray_rx,
+            hidden_to_tray,
+            force_quit: false,
+            last_tray_status: TrayStatus::default(),
+        };
+        let initial_tray = board.compute_tray_status();
+        board.last_tray_status = initial_tray;
+        if let Some(t) = &board.tray {
+            t.update_status(initial_tray);
         }
+        board
     }
 
     fn is_dark_theme(&self) -> bool {
@@ -183,7 +291,12 @@ impl Orbit {
     }
 
     fn sync_native_chrome(&mut self) {
+        let first_sync = !self.chrome_synced;
         window_win::ensure_hooks_installed();
+        if first_sync {
+            window_win::set_window_icon(tray::create_orbit_hicon());
+        }
+        window_win::set_hide_from_taskbar(self.settings.hide_from_taskbar);
         let dark = self.is_dark_theme();
         window_win::apply_window_chrome(dark);
         if self.settings.screen_locked {
@@ -205,6 +318,65 @@ impl Orbit {
         self.chrome_synced = true;
     }
 
+    fn compute_tray_status(&self) -> TrayStatus {
+        let tasks = self.snapshot.tasks.as_deref().unwrap_or_default();
+        TrayStatus {
+            visible: !self.hidden_to_tray,
+            locked: self.settings.screen_locked,
+            pinned: self.settings.always_on_top,
+            running_count: tasks.iter().filter(|t| t.status == Status::Running).count(),
+            waiting_count: tasks.iter().filter(|t| t.status == Status::Waiting).count(),
+        }
+    }
+
+    fn sync_tray_status(&mut self) {
+        let next = self.compute_tray_status();
+        if next != self.last_tray_status {
+            self.last_tray_status = next;
+            if let Some(tray) = &self.tray {
+                tray.update_status(next);
+            }
+        }
+    }
+
+    fn hide_to_tray(&mut self) {
+        if self.tray.is_none() {
+            return;
+        }
+        self.hidden_to_tray = true;
+        self.unlock_hovered = false;
+        window_win::hide_window_to_tray();
+        self.sync_tray_status();
+    }
+
+    fn show_from_tray(&mut self) {
+        self.hidden_to_tray = false;
+        window_win::set_hide_from_taskbar(self.settings.hide_from_taskbar);
+        window_win::show_window_from_tray(
+            self.settings.screen_locked,
+            self.settings.always_on_top,
+            self.settings.lock_click_through,
+        );
+        self.sync_tray_status();
+    }
+
+    fn quit_app(&mut self, cx: &mut Context<Self>) {
+        self.force_quit = true;
+        self.tray = None;
+        cx.quit();
+    }
+
+    fn toggle_close_to_tray(&mut self) {
+        self.settings.close_to_tray = !self.settings.close_to_tray;
+        self.persist_settings();
+    }
+
+    fn toggle_hide_from_taskbar(&mut self) {
+        self.settings.hide_from_taskbar = !self.settings.hide_from_taskbar;
+        window_win::set_hide_from_taskbar(self.settings.hide_from_taskbar);
+        self.persist_settings();
+    }
+
     fn persist_settings(&mut self) {
         if let Err(err) = self.settings.save() {
             self.set_notice(Err(err));
@@ -216,6 +388,7 @@ impl Orbit {
         self.settings.always_on_top = next;
         window_win::set_always_on_top(next);
         self.persist_settings();
+        self.sync_tray_status();
         let msg = if next {
             "已钉在桌面最前"
         } else {
@@ -240,6 +413,7 @@ impl Orbit {
             self.settings.lock_click_through,
         );
         self.persist_settings();
+        self.sync_tray_status();
         let msg = if next {
             "已锁定到屏幕 · 悬停右上角或按 Ctrl+Alt+L 解锁"
         } else {
@@ -754,30 +928,54 @@ impl Orbit {
         if self.settings.screen_locked {
             // Keep locked overlay clean & distraction-free; no toolbar chrome buttons.
         } else if on_settings {
-            right = right.child(
-                div()
-                    .id("settings-reset")
-                    .cursor_pointer()
-                    .h(px(28.0))
-                    .px(px(9.0))
-                    .rounded(px(5.0))
-                    .bg(p.control)
-                    .border_1()
-                    .border_color(p.stroke)
-                    .flex()
-                    .items_center()
-                    .gap(px(5.0))
-                    .text_size(px(12.0))
-                    .text_color(p.ink_2)
-                    .hover(move |s| s.bg(p.control_hover).text_color(p.ink))
-                    .active(move |s| s.bg(p.press))
-                    .on_click(cx.listener(|board, _, _, cx| {
-                        board.reset_settings();
-                        cx.notify();
-                    }))
-                    .child(icon("icons/rotate-ccw.svg", 13.0, p.ink_2))
-                    .child("恢复默认"),
-            );
+            right = right
+                .child(
+                    div()
+                        .id("settings-reset")
+                        .cursor_pointer()
+                        .h(px(28.0))
+                        .px(px(9.0))
+                        .rounded(px(5.0))
+                        .bg(p.control)
+                        .border_1()
+                        .border_color(p.stroke)
+                        .flex()
+                        .items_center()
+                        .gap(px(5.0))
+                        .text_size(px(12.0))
+                        .text_color(p.ink_2)
+                        .hover(move |s| s.bg(p.control_hover).text_color(p.ink))
+                        .active(move |s| s.bg(p.press))
+                        .on_click(cx.listener(|board, _, _, cx| {
+                            board.reset_settings();
+                            cx.notify();
+                        }))
+                        .child(icon("icons/rotate-ccw.svg", 13.0, p.ink_2))
+                        .child("恢复默认"),
+                )
+                .child(
+                    div()
+                        .id("settings-quit")
+                        .cursor_pointer()
+                        .h(px(28.0))
+                        .px(px(9.0))
+                        .rounded(px(5.0))
+                        .bg(p.control)
+                        .border_1()
+                        .border_color(p.stroke)
+                        .flex()
+                        .items_center()
+                        .gap(px(5.0))
+                        .text_size(px(12.0))
+                        .text_color(p.danger)
+                        .hover(move |s| s.bg(p.control_hover))
+                        .active(move |s| s.bg(p.press))
+                        .on_click(cx.listener(|board, _, _, cx| {
+                            board.quit_app(cx);
+                        }))
+                        .child(icon("icons/power.svg", 13.0, p.danger))
+                        .child("退出"),
+                );
         } else if self.snapshot.mode != MonitorMode::Demo {
             right = right.child(
                 div()
@@ -1692,6 +1890,26 @@ impl Orbit {
             }),
         );
 
+        let close_to_tray_switch = self.toggle_switch(
+            "toggle-close-to-tray",
+            p,
+            self.settings.close_to_tray,
+            cx.listener(|board, _, _, cx| {
+                board.toggle_close_to_tray();
+                cx.notify();
+            }),
+        );
+
+        let hide_taskbar_switch = self.toggle_switch(
+            "toggle-hide-taskbar",
+            p,
+            self.settings.hide_from_taskbar,
+            cx.listener(|board, _, _, cx| {
+                board.toggle_hide_from_taskbar();
+                cx.notify();
+            }),
+        );
+
         let update_card = self.render_update_card(p, cx);
 
         div()
@@ -1760,6 +1978,23 @@ impl Orbit {
                 "外观主题",
                 "切换深色、浅色或跟随 Windows 系统主题",
                 Some(theme_segment.into_any_element()),
+                None,
+            ))
+            .child(div().pt(px(4.0)).child(section_heading(p, "后台与托盘")))
+            .child(setting_card(
+                p,
+                "icons/tray.svg",
+                "关闭窗口时隐藏到系统托盘",
+                "点击关闭按钮保持后台运行与任务监控，可从托盘重新打开或退出",
+                Some(close_to_tray_switch),
+                None,
+            ))
+            .child(setting_card(
+                p,
+                "icons/eye-off.svg",
+                "在任务栏隐藏图标",
+                "仅在系统托盘显示图标，不占用任务栏空间",
+                Some(hide_taskbar_switch),
                 None,
             ))
             .child(div().pt(px(4.0)).child(section_heading(p, "软件更新")))
