@@ -12,7 +12,8 @@ mod window_win;
 
 use assets::OrbitAssets;
 use gpui::{
-    App, AppContext, Application, Bounds, TitlebarOptions, WindowBounds, WindowOptions, px, size,
+    App, AppContext, Application, Bounds, TitlebarOptions, WindowBackgroundAppearance,
+    WindowBounds, WindowOptions, px, size,
 };
 use monitor::MonitorMode;
 use settings::AppSettings;
@@ -52,6 +53,7 @@ fn main() {
                     }),
                     window_bounds: Some(WindowBounds::Windowed(bounds)),
                     window_min_size: Some(size(px(360.), px(340.))),
+                    window_background: WindowBackgroundAppearance::Transparent,
                     ..Default::default()
                 },
                 move |_, cx| cx.new(|cx| Orbit::new(mode.clone(), settings.clone(), cx)),

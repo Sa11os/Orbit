@@ -1,6 +1,9 @@
 use crate::monitor::{self, MonitorHandle, MonitorMode, MonitorSnapshot};
 use crate::navigator;
-use crate::settings::{AppSettings, MAX_VISIBLE_TASKS, MIN_VISIBLE_TASKS, ThemePreference};
+use crate::settings::{
+    AppSettings, MAX_LOCK_OPACITY, MAX_VISIBLE_TASKS, MIN_LOCK_OPACITY, MIN_VISIBLE_TASKS,
+    ThemePreference,
+};
 use crate::task::{self, Source, Status, Task};
 use crate::theme::Palette;
 use crate::window_win;
@@ -12,6 +15,8 @@ use std::time::{Duration, Instant};
 
 const CAPTION_BTN_WIDTH: f32 = 44.0;
 const CAPTION_BTN_HEIGHT: f32 = 32.0;
+const UNLOCK_ZONE_WIDTH: f32 = 104.0;
+const UNLOCK_ZONE_HEIGHT: f32 = 36.0;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Page {
@@ -34,6 +39,7 @@ pub struct Orbit {
     notice: Option<Notice>,
     now_epoch: i64,
     chrome_synced: bool,
+    unlock_hovered: bool,
 }
 
 impl Orbit {
@@ -44,13 +50,33 @@ impl Orbit {
         cx.spawn(async move |this, cx| {
             let mut last_clock_tick = Instant::now();
             loop {
+                let poll_ms = this
+                    .read_with(cx, |board, _| {
+                        if board.settings.screen_locked {
+                            50
+                        } else {
+                            150
+                        }
+                    })
+                    .unwrap_or(150);
                 cx.background_executor()
-                    .timer(Duration::from_millis(150))
+                    .timer(Duration::from_millis(poll_ms))
                     .await;
 
                 let keep_running = this
                     .update(cx, |board, cx| {
                         let mut changed = false;
+
+                        let lock_poll =
+                            window_win::poll_lock_controls(UNLOCK_ZONE_WIDTH, UNLOCK_ZONE_HEIGHT);
+                        if lock_poll.hotkey_toggled {
+                            board.toggle_screen_lock();
+                            changed = true;
+                        }
+                        if lock_poll.cursor_in_unlock_zone != board.unlock_hovered {
+                            board.unlock_hovered = lock_poll.cursor_in_unlock_zone;
+                            changed = true;
+                        }
 
                         while let Ok(next) = board.monitor.rx.try_recv() {
                             board.now_epoch = next.updated_at_epoch;
@@ -107,6 +133,7 @@ impl Orbit {
             notice: None,
             now_epoch,
             chrome_synced: false,
+            unlock_hovered: false,
         }
     }
 
@@ -123,9 +150,25 @@ impl Orbit {
     }
 
     fn sync_native_chrome(&mut self) {
+        window_win::ensure_hooks_installed();
         let dark = self.is_dark_theme();
         window_win::apply_window_chrome(dark);
-        window_win::set_always_on_top(self.settings.always_on_top);
+        if self.settings.screen_locked {
+            if let Some(pos) = self.settings.locked_position {
+                window_win::restore_window_position(pos);
+            }
+            window_win::apply_lock_mode(
+                true,
+                self.settings.always_on_top,
+                self.settings.lock_click_through,
+            );
+        } else {
+            window_win::apply_lock_mode(
+                false,
+                self.settings.always_on_top,
+                self.settings.lock_click_through,
+            );
+        }
         self.chrome_synced = true;
     }
 
@@ -146,6 +189,47 @@ impl Orbit {
             "已取消桌面置顶"
         };
         self.set_notice(Ok(msg.to_owned()));
+    }
+
+    fn toggle_screen_lock(&mut self) {
+        let next = !self.settings.screen_locked;
+        self.settings.screen_locked = next;
+        self.unlock_hovered = false;
+        if next {
+            self.page = Page::Tasks;
+            if let Some(pos) = window_win::get_window_position() {
+                self.settings.locked_position = Some(pos);
+            }
+        }
+        window_win::apply_lock_mode(
+            next,
+            self.settings.always_on_top,
+            self.settings.lock_click_through,
+        );
+        self.persist_settings();
+        let msg = if next {
+            "已锁定到屏幕 · 悬停右上角或按 Ctrl+Alt+L 解锁"
+        } else {
+            "已解除屏幕锁定"
+        };
+        self.set_notice(Ok(msg.to_owned()));
+    }
+
+    fn toggle_lock_click_through(&mut self) {
+        self.settings.lock_click_through = !self.settings.lock_click_through;
+        if self.settings.screen_locked {
+            window_win::apply_lock_mode(
+                true,
+                self.settings.always_on_top,
+                self.settings.lock_click_through,
+            );
+        }
+        self.persist_settings();
+    }
+
+    fn set_lock_opacity(&mut self, percent: u8) {
+        self.settings.lock_opacity_percent = percent.clamp(MIN_LOCK_OPACITY, MAX_LOCK_OPACITY);
+        self.persist_settings();
     }
 
     fn set_max_visible_tasks(&mut self, value: Option<usize>) {
@@ -223,12 +307,125 @@ impl Orbit {
             MonitorMode::Demo => ("示例数据", p.accent),
         };
 
+        let locked = self.settings.screen_locked;
+        if locked {
+            let hovered = self.unlock_hovered;
+            let unlock_btn = div()
+                .id("caption-unlock")
+                .flex_shrink_0()
+                .w(px(UNLOCK_ZONE_WIDTH))
+                .h(px(UNLOCK_ZONE_HEIGHT))
+                .px(px(10.0))
+                .flex()
+                .items_center()
+                .justify_end()
+                .cursor_pointer()
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(cx.listener(|board, _, _, cx| {
+                    board.toggle_screen_lock();
+                    cx.notify();
+                }))
+                .child(
+                    div()
+                        .h(px(24.0))
+                        .px(px(9.0))
+                        .rounded(px(5.0))
+                        .bg(if hovered { p.accent } else { p.accent_tint })
+                        .border_1()
+                        .border_color(if hovered {
+                            p.accent
+                        } else {
+                            p.accent.opacity(0.45)
+                        })
+                        .flex()
+                        .items_center()
+                        .gap(px(5.0))
+                        .text_size(px(11.0))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(if hovered { p.on_accent } else { p.accent })
+                        .child(icon(
+                            if hovered {
+                                "icons/lock-open.svg"
+                            } else {
+                                "icons/lock.svg"
+                            },
+                            12.0,
+                            if hovered { p.on_accent } else { p.accent },
+                        ))
+                        .child(if hovered { "点击解锁" } else { "已锁定" }),
+                );
+
+            return div()
+                .id("title-bar")
+                .h(px(36.0))
+                .flex_shrink_0()
+                .flex()
+                .items_center()
+                .justify_between()
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .h_full()
+                        .pl(px(14.0))
+                        .pr(px(8.0))
+                        .flex()
+                        .items_center()
+                        .gap(px(8.0))
+                        .child(icon("icons/orbit.svg", 16.0, p.accent))
+                        .child(
+                            div()
+                                .text_size(px(13.0))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(p.ink)
+                                .child("Orbit"),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(5.0))
+                                .px(px(7.0))
+                                .py(px(2.0))
+                                .rounded(px(4.0))
+                                .bg(p.layer_strong)
+                                .border_1()
+                                .border_color(p.stroke)
+                                .text_size(px(11.0))
+                                .text_color(p.ink_2)
+                                .child(div().size(px(6.0)).rounded_full().bg(mode_dot))
+                                .child(mode_label),
+                        ),
+                )
+                .child(unlock_btn)
+                .into_any_element();
+        }
+
         let pinned = self.settings.always_on_top;
         let max_icon = if window.is_maximized() {
             "icons/win-restore.svg"
         } else {
             "icons/win-max.svg"
         };
+
+        let lock_btn = div()
+            .id("caption-lock")
+            .relative()
+            .flex_shrink_0()
+            .w(px(42.0))
+            .h(px(CAPTION_BTN_HEIGHT))
+            .flex()
+            .items_center()
+            .justify_center()
+            .cursor_pointer()
+            .hover(move |s| s.bg(p.hover_strong))
+            .active(move |s| s.bg(p.press))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_click(cx.listener(|board, _, _, cx| {
+                board.toggle_screen_lock();
+                cx.notify();
+            }))
+            .child(icon("icons/lock-open.svg", 14.0, p.ink_2));
 
         let pin_btn = div()
             .id("caption-pin")
@@ -358,6 +555,7 @@ impl Orbit {
                     .flex()
                     .items_center()
                     .h(px(CAPTION_BTN_HEIGHT))
+                    .child(lock_btn)
                     .child(pin_btn)
                     .child(win_btn(
                         "win-min",
@@ -477,7 +675,9 @@ impl Orbit {
         };
 
         let mut right = div().flex().items_center().gap(px(6.0));
-        if on_settings {
+        if self.settings.screen_locked {
+            // Keep locked overlay clean & distraction-free; no toolbar chrome buttons.
+        } else if on_settings {
             right = right.child(
                 div()
                     .id("settings-reset")
@@ -530,57 +730,63 @@ impl Orbit {
             );
         }
 
-        right = right.child(
-            div()
-                .id("toolbar-settings")
-                .cursor_pointer()
-                .h(px(28.0))
-                .px(px(9.0))
-                .rounded(px(5.0))
-                .bg(if on_settings {
-                    p.accent_tint
-                } else {
-                    p.control
-                })
-                .border_1()
-                .border_color(if on_settings {
-                    p.accent.opacity(0.4)
-                } else {
-                    p.stroke
-                })
-                .flex()
-                .items_center()
-                .gap(px(5.0))
-                .text_size(px(12.0))
-                .font_weight(if on_settings {
-                    FontWeight::MEDIUM
-                } else {
-                    FontWeight::NORMAL
-                })
-                .text_color(if on_settings { p.accent } else { p.ink_2 })
-                .hover(move |s| {
-                    s.bg(if on_settings {
-                        p.accent.opacity(0.22)
+        if !self.settings.screen_locked {
+            right = right.child(
+                div()
+                    .id("toolbar-settings")
+                    .cursor_pointer()
+                    .h(px(28.0))
+                    .px(px(9.0))
+                    .rounded(px(5.0))
+                    .bg(if on_settings {
+                        p.accent_tint
                     } else {
-                        p.control_hover
+                        p.control
                     })
-                    .text_color(if on_settings { p.accent } else { p.ink })
-                })
-                .active(move |s| s.bg(p.press))
-                .on_click(cx.listener(|board, _, _, cx| {
-                    board.page = match board.page {
-                        Page::Tasks => Page::Settings,
-                        Page::Settings => Page::Tasks,
-                    };
-                    cx.notify();
-                }))
-                .child(icon(
-                    "icons/settings.svg",
-                    13.0,
-                    if on_settings { p.accent } else { p.ink_2 },
-                ))
-                .child("设置"),
-        );
+                    .border_1()
+                    .border_color(if on_settings {
+                        p.accent.opacity(0.4)
+                    } else {
+                        p.stroke
+                    })
+                    .flex()
+                    .items_center()
+                    .gap(px(5.0))
+                    .text_size(px(12.0))
+                    .font_weight(if on_settings {
+                        FontWeight::MEDIUM
+                    } else {
+                        FontWeight::NORMAL
+                    })
+                    .text_color(if on_settings { p.accent } else { p.ink_2 })
+                    .hover(move |s| {
+                        s.bg(if on_settings {
+                            p.accent.opacity(0.22)
+                        } else {
+                            p.control_hover
+                        })
+                        .text_color(if on_settings {
+                            p.accent
+                        } else {
+                            p.ink
+                        })
+                    })
+                    .active(move |s| s.bg(p.press))
+                    .on_click(cx.listener(|board, _, _, cx| {
+                        board.page = match board.page {
+                            Page::Tasks => Page::Settings,
+                            Page::Settings => Page::Tasks,
+                        };
+                        cx.notify();
+                    }))
+                    .child(icon(
+                        "icons/settings.svg",
+                        13.0,
+                        if on_settings { p.accent } else { p.ink_2 },
+                    ))
+                    .child("设置"),
+            );
+        }
 
         div()
             .h(px(38.0))
@@ -1186,6 +1392,81 @@ impl Orbit {
             }),
         );
 
+        let lock_switch = self.toggle_switch(
+            "toggle-screen-lock",
+            p,
+            self.settings.screen_locked,
+            cx.listener(|board, _, _, cx| {
+                board.toggle_screen_lock();
+                cx.notify();
+            }),
+        );
+
+        let click_through_switch = self.toggle_switch(
+            "toggle-lock-click-through",
+            p,
+            self.settings.lock_click_through,
+            cx.listener(|board, _, _, cx| {
+                board.toggle_lock_click_through();
+                cx.notify();
+            }),
+        );
+
+        let mut opacity_segment = div()
+            .flex()
+            .items_center()
+            .gap(px(2.0))
+            .p(px(2.0))
+            .rounded(px(5.0))
+            .bg(p.control)
+            .border_1()
+            .border_color(p.stroke);
+
+        for (id, label, value) in [
+            ("opacity-60", "60%", 60u8),
+            ("opacity-75", "75%", 75u8),
+            ("opacity-85", "85%", 85u8),
+            ("opacity-100", "100%", 100u8),
+        ] {
+            let active = self.settings.lock_opacity_percent == value;
+            opacity_segment = opacity_segment.child(
+                div()
+                    .id(id)
+                    .cursor_pointer()
+                    .h(px(24.0))
+                    .px(px(9.0))
+                    .rounded(px(4.0))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_size(px(12.0))
+                    .font_weight(if active {
+                        FontWeight::MEDIUM
+                    } else {
+                        FontWeight::NORMAL
+                    })
+                    .bg(if active {
+                        p.control_checked
+                    } else {
+                        Hsla::transparent_black()
+                    })
+                    .text_color(if active { p.ink } else { p.ink_2 })
+                    .hover(move |s| {
+                        s.bg(if active {
+                            p.control_checked
+                        } else {
+                            p.hover_strong
+                        })
+                        .text_color(p.ink)
+                    })
+                    .on_click(cx.listener(move |board, _, _, cx| {
+                        board.set_lock_opacity(value);
+                        cx.notify();
+                    }))
+                    .child(label),
+            );
+        }
+
         let mut theme_segment = div()
             .flex()
             .items_center()
@@ -1278,6 +1559,30 @@ impl Orbit {
             ))
             .child(setting_card(
                 p,
+                "icons/lock.svg",
+                "锁定到屏幕（桌面常驻）",
+                "固定位置与尺寸，按 Win+D / Win+空格 仍留在桌面（快捷键 Ctrl+Alt+L）",
+                Some(lock_switch),
+                None,
+            ))
+            .child(setting_card(
+                p,
+                "icons/mouse-pointer.svg",
+                "锁定时鼠标穿透",
+                "锁定后鼠标点击穿透到下层窗口，悬停右上角锁图标即可解锁",
+                Some(click_through_switch),
+                None,
+            ))
+            .child(setting_card(
+                p,
+                "icons/opacity.svg",
+                "锁定时背景不透明度",
+                "调整桌面锁定模式下的背景通透程度",
+                Some(opacity_segment.into_any_element()),
+                None,
+            ))
+            .child(setting_card(
+                p,
                 "icons/theme.svg",
                 "外观主题",
                 "切换深色、浅色或跟随 Windows 系统主题",
@@ -1333,7 +1638,18 @@ impl Orbit {
         let (left_text, left_color) = match &self.notice {
             Some(n) if n.is_error => (n.text.clone(), p.danger),
             Some(n) => (n.text.clone(), p.ok),
+            None if self.settings.screen_locked => {
+                ("悬停右上角解锁 · Ctrl+Alt+L".to_owned(), p.ink_2)
+            }
             None => (self.connection_summary(), p.ink_2),
+        };
+
+        let status_badge = if self.settings.screen_locked {
+            Some("已锁屏")
+        } else if self.settings.always_on_top {
+            Some("已置顶")
+        } else {
+            None
         };
 
         div()
@@ -1362,7 +1678,7 @@ impl Orbit {
                             .text_color(left_color)
                             .child(left_text),
                     )
-                    .when(self.settings.always_on_top, |el| {
+                    .when_some(status_badge, |el, badge| {
                         el.child(
                             div()
                                 .flex_shrink_0()
@@ -1371,7 +1687,7 @@ impl Orbit {
                                 .rounded(px(3.0))
                                 .bg(p.accent_tint)
                                 .text_color(p.accent)
-                                .child("已置顶"),
+                                .child(badge),
                         )
                     }),
             )
@@ -1487,12 +1803,19 @@ impl Render for Orbit {
             Page::Settings => self.render_settings_page(p, cx),
         };
 
+        let window_bg = if self.settings.screen_locked {
+            p.window_bg
+                .opacity(f32::from(self.settings.lock_opacity_percent) / 100.0)
+        } else {
+            p.window_bg
+        };
+
         div()
             .size_full()
             .flex()
             .flex_col()
             .font_family("Microsoft YaHei UI")
-            .bg(p.window_bg)
+            .bg(window_bg)
             .text_color(p.ink)
             .child(self.render_titlebar(p, window, cx))
             .child(self.render_page_bar(p, tasks, cx))

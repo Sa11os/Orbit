@@ -6,6 +6,9 @@ use std::path::{Path, PathBuf};
 pub const MIN_VISIBLE_TASKS: usize = 1;
 pub const MAX_VISIBLE_TASKS: usize = 50;
 pub const DEFAULT_VISIBLE_TASKS: usize = 10;
+pub const MIN_LOCK_OPACITY: u8 = 40;
+pub const MAX_LOCK_OPACITY: u8 = 100;
+pub const DEFAULT_LOCK_OPACITY: u8 = 85;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -31,6 +34,14 @@ impl ThemePreference {
 pub struct AppSettings {
     /// Keep Orbit pinned above other desktop windows.
     pub always_on_top: bool,
+    /// Desktop lyrics-style lock: fix position/size, survive Win+D / Aero Peek, optional click-through.
+    pub screen_locked: bool,
+    /// Pass mouse clicks through to underlying apps when screen-locked (except the Unlock hotspot).
+    pub lock_click_through: bool,
+    /// Background opacity percentage (40..=100) while screen-locked.
+    pub lock_opacity_percent: u8,
+    /// Last saved screen position `(x, y)` in physical pixels when locked so Orbit reopens in place.
+    pub locked_position: Option<(i32, i32)>,
     /// Maximum number of tasks shown in the main list (`None` = unlimited).
     pub max_visible_tasks: Option<usize>,
     /// Whether to display elapsed/usage time for each task.
@@ -43,6 +54,10 @@ impl Default for AppSettings {
     fn default() -> Self {
         Self {
             always_on_top: false,
+            screen_locked: false,
+            lock_click_through: true,
+            lock_opacity_percent: DEFAULT_LOCK_OPACITY,
+            locked_position: None,
             max_visible_tasks: Some(DEFAULT_VISIBLE_TASKS),
             show_task_duration: true,
             theme: ThemePreference::Dark,
@@ -55,6 +70,9 @@ impl AppSettings {
         self.max_visible_tasks = self
             .max_visible_tasks
             .map(|n| n.clamp(MIN_VISIBLE_TASKS, MAX_VISIBLE_TASKS));
+        self.lock_opacity_percent = self
+            .lock_opacity_percent
+            .clamp(MIN_LOCK_OPACITY, MAX_LOCK_OPACITY);
         self
     }
 
@@ -108,17 +126,21 @@ mod tests {
     fn sanitizes_list_count_bounds() {
         let low = AppSettings {
             max_visible_tasks: Some(0),
+            lock_opacity_percent: 10,
             ..Default::default()
         }
         .sanitized();
         assert_eq!(low.max_visible_tasks, Some(MIN_VISIBLE_TASKS));
+        assert_eq!(low.lock_opacity_percent, MIN_LOCK_OPACITY);
 
         let high = AppSettings {
             max_visible_tasks: Some(999),
+            lock_opacity_percent: 250,
             ..Default::default()
         }
         .sanitized();
         assert_eq!(high.max_visible_tasks, Some(MAX_VISIBLE_TASKS));
+        assert_eq!(high.lock_opacity_percent, MAX_LOCK_OPACITY);
 
         let unlimited = AppSettings {
             max_visible_tasks: None,
@@ -134,6 +156,10 @@ mod tests {
         let path = dir.join("settings.json");
         let expected = AppSettings {
             always_on_top: true,
+            screen_locked: true,
+            lock_click_through: false,
+            lock_opacity_percent: 75,
+            locked_position: Some((1420, 48)),
             max_visible_tasks: Some(5),
             show_task_duration: false,
             theme: ThemePreference::Light,
