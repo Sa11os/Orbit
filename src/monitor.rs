@@ -188,14 +188,34 @@ pub fn collect_snapshot(mode: &MonitorMode) -> MonitorSnapshot {
     let now = now_epoch_secs();
     let updated_at_label = local_clock_hms();
     match mode {
-        MonitorMode::Demo => MonitorSnapshot {
-            mode: mode.clone(),
-            tasks: task::parse(include_str!("../example.json")),
-            antigravity_connected: false,
-            chatgpt_connected: false,
-            updated_at_epoch: now,
-            updated_at_label,
-        },
+        MonitorMode::Demo => {
+            let tasks = task::parse(include_str!("../example.json")).map(|mut list| {
+                let demo_spans: [(i64, Option<u64>, i64); 3] =
+                    [(402, None, 12), (78, None, 4), (325, Some(325), 90)];
+                for (i, item) in list.iter_mut().enumerate() {
+                    if let Some(&(start_ago, fixed_dur, updated_ago)) = demo_spans.get(i) {
+                        if item.started_at.is_none() {
+                            item.started_at = Some(now.saturating_sub(start_ago));
+                        }
+                        if item.duration_secs.is_none() {
+                            item.duration_secs = fixed_dur;
+                        }
+                        if item.updated_at.is_none() {
+                            item.updated_at = Some(now.saturating_sub(updated_ago));
+                        }
+                    }
+                }
+                list
+            });
+            MonitorSnapshot {
+                mode: mode.clone(),
+                tasks,
+                antigravity_connected: false,
+                chatgpt_connected: false,
+                updated_at_epoch: now,
+                updated_at_label,
+            }
+        }
         MonitorMode::File(path) => {
             let tasks = std::fs::read_to_string(path)
                 .map_err(|_| "读取失败，请检查文件路径和编码".to_owned())
@@ -320,6 +340,7 @@ struct AgySummaryRow {
     status: String,
     not_fully_idle: i64,
     last_modified_time: String,
+    last_user_input_time: String,
 }
 
 #[derive(Default)]
@@ -336,7 +357,8 @@ fn scan_antigravity(agy_root: &Path, now: i64) -> (bool, Vec<Task>) {
     };
 
     let rows = match db.query(
-        "SELECT conversation_id, title, preview, status, not_fully_idle, last_modified_time \
+        "SELECT conversation_id, title, preview, status, not_fully_idle, \
+                last_modified_time, COALESCE(last_user_input_time, '') \
          FROM conversation_summaries \
          WHERE parent_conversation_id = '' AND killed = 0 \
          ORDER BY last_modified_time DESC \
@@ -348,6 +370,7 @@ fn scan_antigravity(agy_root: &Path, now: i64) -> (bool, Vec<Task>) {
             status: row.text(3),
             not_fully_idle: row.i64(4),
             last_modified_time: row.text(5),
+            last_user_input_time: row.text(6),
         },
     ) {
         Ok(rows) => rows,
@@ -370,6 +393,8 @@ fn scan_antigravity(agy_root: &Path, now: i64) -> (bool, Vec<Task>) {
         }
 
         let updated_at = parse_rfc3339_to_epoch(&row.last_modified_time);
+        let started_at = parse_rfc3339_to_epoch(&row.last_user_input_time)
+            .filter(|&ts| ts > 0 && updated_at.is_none_or(|u| ts <= u + 5));
         let is_active = row.not_fully_idle != 0
             || matches!(
                 row.status.as_str(),
@@ -408,6 +433,13 @@ fn scan_antigravity(agy_root: &Path, now: i64) -> (bool, Vec<Task>) {
             continue;
         };
 
+        let duration_secs = match status {
+            Status::Running => None,
+            Status::Waiting => {
+                started_at.and_then(|s| updated_at.filter(|&u| u >= s).map(|u| (u - s) as u64))
+            }
+        };
+
         let title = first_non_empty(&[
             row.title.as_str(),
             ann.title.as_deref().unwrap_or(""),
@@ -421,6 +453,8 @@ fn scan_antigravity(agy_root: &Path, now: i64) -> (bool, Vec<Task>) {
             title: title.clone(),
             status,
             detail,
+            started_at,
+            duration_secs,
             updated_at,
             target: Some(TaskTarget::AntigravitySession {
                 conversation_id: row.conversation_id,
@@ -568,6 +602,7 @@ struct CatalogEntry {
     host_id: String,
     display_title: String,
     source_kind: String,
+    source_created_at: i64,
     source_updated_at: i64,
     chatgpt_async_status: Option<i64>,
     missing_candidate: i64,
@@ -579,6 +614,7 @@ struct StateThreadRow {
     name: Option<String>,
     title: String,
     rollout_path: String,
+    created_at: i64,
     updated_at: i64,
     first_unread_turn: Option<String>,
 }
@@ -590,6 +626,23 @@ enum RolloutState {
     WaitingApproval,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct RolloutInfo {
+    state: RolloutState,
+    turn_started_at: Option<i64>,
+    last_event_at: Option<i64>,
+}
+
+impl Default for RolloutInfo {
+    fn default() -> Self {
+        Self {
+            state: RolloutState::Idle,
+            turn_started_at: None,
+            last_event_at: None,
+        }
+    }
+}
+
 fn scan_chatgpt(codex_root: &Path, now: i64) -> (bool, Vec<Task>) {
     let codex_db_path = codex_root.join("sqlite").join("codex.db");
     let state_db_path = codex_root.join("state_5.sqlite");
@@ -598,14 +651,14 @@ fn scan_chatgpt(codex_root: &Path, now: i64) -> (bool, Vec<Task>) {
     let mut catalog: HashMap<String, CatalogEntry> = HashMap::new();
     let mut active_turn_ids: HashMap<String, i64> = HashMap::new();
     let mut inbox_waiting: Vec<(String, String, i64)> = Vec::new();
-    let mut automation_tasks: Vec<(String, String, Status, String, i64)> = Vec::new();
+    let mut automation_tasks: Vec<(String, String, Status, String, i64, i64)> = Vec::new();
 
     if let Ok(db) = SqliteDb::open_readonly(&codex_db_path) {
         connected = true;
 
         if let Ok(rows) = db.query(
-            "SELECT thread_id, host_id, display_title, source_kind, source_updated_at, \
-                    chatgpt_async_status, missing_candidate, conversation_origin \
+            "SELECT thread_id, host_id, display_title, source_kind, source_created_at, \
+                    source_updated_at, chatgpt_async_status, missing_candidate, conversation_origin \
              FROM local_thread_catalog \
              ORDER BY source_updated_at DESC \
              LIMIT 250",
@@ -616,10 +669,15 @@ fn scan_chatgpt(codex_root: &Path, now: i64) -> (bool, Vec<Task>) {
                         host_id: row.text(1),
                         display_title: row.text(2),
                         source_kind: row.text(3),
-                        source_updated_at: row.opt_f64(4).unwrap_or(0.0) as i64,
-                        chatgpt_async_status: row.opt_i64(5),
-                        missing_candidate: row.i64(6),
-                        conversation_origin: row.opt_text(7),
+                        source_created_at: normalize_unix_secs(
+                            row.opt_f64(4).unwrap_or(0.0) as i64,
+                        ),
+                        source_updated_at: normalize_unix_secs(
+                            row.opt_f64(5).unwrap_or(0.0) as i64,
+                        ),
+                        chatgpt_async_status: row.opt_i64(6),
+                        missing_candidate: row.i64(7),
+                        conversation_origin: row.opt_text(8),
                     },
                 )
             },
@@ -659,7 +717,7 @@ fn scan_chatgpt(codex_root: &Path, now: i64) -> (bool, Vec<Task>) {
 
         if let Ok(rows) = db.query(
             "SELECT thread_id, COALESCE(NULLIF(TRIM(thread_title), ''), inbox_title, ''), \
-                    status, read_at, updated_at \
+                    status, read_at, created_at, updated_at \
              FROM automation_runs \
              ORDER BY updated_at DESC LIMIT 20",
             |row| {
@@ -669,10 +727,11 @@ fn scan_chatgpt(codex_root: &Path, now: i64) -> (bool, Vec<Task>) {
                     row.text(2),
                     row.opt_i64(3),
                     normalize_unix_secs(row.i64(4)),
+                    normalize_unix_secs(row.i64(5)),
                 )
             },
         ) {
-            for (tid, title, status_str, read_at, upd) in rows {
+            for (tid, title, status_str, read_at, created, upd) in rows {
                 let upper = status_str.to_ascii_uppercase();
                 if matches!(upper.as_str(), "RUNNING" | "IN_PROGRESS" | "PENDING") {
                     automation_tasks.push((
@@ -680,6 +739,7 @@ fn scan_chatgpt(codex_root: &Path, now: i64) -> (bool, Vec<Task>) {
                         title,
                         Status::Running,
                         "自动化运行中".to_owned(),
+                        created,
                         upd,
                     ));
                 } else if read_at.is_none() && now.saturating_sub(upd) <= UNREAD_RECENCY_SECS {
@@ -688,6 +748,7 @@ fn scan_chatgpt(codex_root: &Path, now: i64) -> (bool, Vec<Task>) {
                         title,
                         Status::Waiting,
                         "自动化结果待查看".to_owned(),
+                        created,
                         upd,
                     ));
                 }
@@ -702,7 +763,7 @@ fn scan_chatgpt(codex_root: &Path, now: i64) -> (bool, Vec<Task>) {
         connected = true;
 
         if let Ok(rows) = db.query(
-            "SELECT t.id, t.name, t.title, t.rollout_path, t.updated_at, r.first_unread_turn \
+            "SELECT t.id, t.name, t.title, t.rollout_path, t.created_at, t.updated_at, r.first_unread_turn \
              FROM threads t \
              LEFT JOIN thread_read_receipts r ON t.id = r.thread_id \
              WHERE t.archived = 0 \
@@ -714,8 +775,9 @@ fn scan_chatgpt(codex_root: &Path, now: i64) -> (bool, Vec<Task>) {
                 name: row.opt_text(1),
                 title: row.text(2),
                 rollout_path: row.text(3),
-                updated_at: normalize_unix_secs(row.i64(4)),
-                first_unread_turn: row.opt_text(5),
+                created_at: normalize_unix_secs(row.i64(4)),
+                updated_at: normalize_unix_secs(row.i64(5)),
+                first_unread_turn: row.opt_text(6),
             },
         ) {
             for (idx, row) in rows.into_iter().enumerate() {
@@ -723,14 +785,19 @@ fn scan_chatgpt(codex_root: &Path, now: i64) -> (bool, Vec<Task>) {
 
                 let mut status_detail: Option<(Status, Option<String>)> = None;
                 let mut updated = row.updated_at;
+                let mut rollout_info: Option<RolloutInfo> = None;
 
                 if let Some(&obs_secs) = active_turn_ids.get(&row.id) {
                     updated = updated.max(obs_secs);
+                    let info = inspect_codex_rollout(Path::new(&row.rollout_path));
+                    rollout_info = Some(info);
                     status_detail = Some((Status::Running, None));
                 } else if idx < 15 && now.saturating_sub(row.updated_at) <= 86_400 {
                     let rollout = Path::new(&row.rollout_path);
                     let mtime = file_mtime_secs(rollout).unwrap_or(row.updated_at);
-                    match inspect_codex_rollout(rollout) {
+                    let info = inspect_codex_rollout(rollout);
+                    rollout_info = Some(info);
+                    match info.state {
                         RolloutState::WaitingApproval
                             if now.saturating_sub(mtime) <= APPROVAL_ROLLOUT_FRESH_SECS =>
                         {
@@ -752,6 +819,9 @@ fn scan_chatgpt(codex_root: &Path, now: i64) -> (bool, Vec<Task>) {
                     && row.first_unread_turn.is_some()
                     && now.saturating_sub(row.updated_at) <= UNREAD_RECENCY_SECS
                 {
+                    if rollout_info.is_none() && idx < 25 {
+                        rollout_info = Some(inspect_codex_rollout(Path::new(&row.rollout_path)));
+                    }
                     status_detail = Some((Status::Waiting, Some("已完成 · 待查看".to_owned())));
                 }
 
@@ -763,6 +833,20 @@ fn scan_chatgpt(codex_root: &Path, now: i64) -> (bool, Vec<Task>) {
                         &row.title,
                     );
                     let target = build_chatgpt_target(&row.id, cat);
+                    let started_at = rollout_info
+                        .and_then(|i| i.turn_started_at)
+                        .or_else(|| (row.created_at > 0).then_some(row.created_at));
+                    let duration_secs = match status {
+                        Status::Running => None,
+                        Status::Waiting => {
+                            let end_ts = rollout_info
+                                .and_then(|i| i.last_event_at)
+                                .unwrap_or(updated);
+                            started_at
+                                .filter(|&s| end_ts >= s)
+                                .map(|s| (end_ts - s) as u64)
+                        }
+                    };
                     tasks_by_id.insert(
                         row.id.clone(),
                         Task {
@@ -771,6 +855,8 @@ fn scan_chatgpt(codex_root: &Path, now: i64) -> (bool, Vec<Task>) {
                             title,
                             status,
                             detail,
+                            started_at,
+                            duration_secs,
                             updated_at: Some(updated),
                             target: Some(target),
                         },
@@ -800,6 +886,8 @@ fn scan_chatgpt(codex_root: &Path, now: i64) -> (bool, Vec<Task>) {
                 title,
                 status: Status::Running,
                 detail: Some("对话生成中".to_owned()),
+                started_at: Some(obs_secs),
+                duration_secs: None,
                 updated_at: Some(obs_secs),
                 target: Some(target),
             },
@@ -817,6 +905,7 @@ fn scan_chatgpt(codex_root: &Path, now: i64) -> (bool, Vec<Task>) {
         {
             let title = clean_chatgpt_title(&cat.display_title, "", "ChatGPT 异步任务");
             let target = build_chatgpt_target(tid, Some(cat));
+            let started_at = (cat.source_created_at > 0).then_some(cat.source_created_at);
             tasks_by_id.insert(
                 tid.clone(),
                 Task {
@@ -825,6 +914,8 @@ fn scan_chatgpt(codex_root: &Path, now: i64) -> (bool, Vec<Task>) {
                     title,
                     status: Status::Running,
                     detail: Some("云端异步执行".to_owned()),
+                    started_at,
+                    duration_secs: None,
                     updated_at: Some(cat.source_updated_at),
                     target: Some(target),
                 },
@@ -833,7 +924,7 @@ fn scan_chatgpt(codex_root: &Path, now: i64) -> (bool, Vec<Task>) {
     }
 
     // Automation runs and unread inbox items.
-    for (tid, raw_title, status, detail, upd) in automation_tasks {
+    for (tid, raw_title, status, detail, created, upd) in automation_tasks {
         if tasks_by_id.contains_key(&tid) {
             continue;
         }
@@ -844,6 +935,11 @@ fn scan_chatgpt(codex_root: &Path, now: i64) -> (bool, Vec<Task>) {
             "自动化任务",
         );
         let target = build_chatgpt_target(&tid, cat);
+        let started_at = (created > 0).then_some(created);
+        let duration_secs = match status {
+            Status::Running => None,
+            Status::Waiting => started_at.filter(|&s| upd >= s).map(|s| (upd - s) as u64),
+        };
         tasks_by_id.insert(
             tid.clone(),
             Task {
@@ -852,6 +948,8 @@ fn scan_chatgpt(codex_root: &Path, now: i64) -> (bool, Vec<Task>) {
                 title,
                 status,
                 detail: Some(detail),
+                started_at,
+                duration_secs,
                 updated_at: Some(upd),
                 target: Some(target),
             },
@@ -869,6 +967,10 @@ fn scan_chatgpt(codex_root: &Path, now: i64) -> (bool, Vec<Task>) {
             "待查看会话",
         );
         let target = build_chatgpt_target(&tid, cat);
+        let started_at = cat
+            .map(|c| c.source_created_at)
+            .filter(|&t| t > 0 && created >= t && created - t <= 86_400);
+        let duration_secs = started_at.map(|s| (created - s) as u64);
         tasks_by_id.insert(
             tid.clone(),
             Task {
@@ -877,6 +979,8 @@ fn scan_chatgpt(codex_root: &Path, now: i64) -> (bool, Vec<Task>) {
                 title,
                 status: Status::Waiting,
                 detail: Some("有未读通知".to_owned()),
+                started_at,
+                duration_secs,
                 updated_at: Some(created),
                 target: Some(target),
             },
@@ -902,15 +1006,15 @@ fn build_chatgpt_target(thread_id: &str, cat: Option<&CatalogEntry>) -> TaskTarg
     }
 }
 
-fn inspect_codex_rollout(path: &Path) -> RolloutState {
+fn inspect_codex_rollout(path: &Path) -> RolloutInfo {
     let Some(tail) = read_file_tail(path, 32 * 1024) else {
-        return RolloutState::Idle;
+        return RolloutInfo::default();
     };
     classify_codex_rollout_tail(&tail)
 }
 
-fn classify_codex_rollout_tail(tail: &str) -> RolloutState {
-    let mut state = RolloutState::Idle;
+fn classify_codex_rollout_tail(tail: &str) -> RolloutInfo {
+    let mut info = RolloutInfo::default();
     for line in tail.lines() {
         let trimmed = line.trim();
         if !trimmed.starts_with('{') {
@@ -919,6 +1023,14 @@ fn classify_codex_rollout_tail(tail: &str) -> RolloutState {
         let Ok(val) = serde_json::from_str::<serde_json::Value>(trimmed) else {
             continue;
         };
+        let ts = val
+            .get("timestamp")
+            .and_then(|v| v.as_str())
+            .and_then(parse_rfc3339_to_epoch);
+        if let Some(t) = ts {
+            info.last_event_at = Some(info.last_event_at.map_or(t, |cur| cur.max(t)));
+        }
+
         let top_type = val.get("type").and_then(|v| v.as_str()).unwrap_or("");
         let payload = val.get("payload");
         let ptype = payload
@@ -929,16 +1041,19 @@ fn classify_codex_rollout_tail(tail: &str) -> RolloutState {
         match top_type {
             "event_msg" => match ptype {
                 "task_started" | "turn_started" | "user_message" => {
-                    state = RolloutState::Running;
+                    info.state = RolloutState::Running;
+                    if let Some(t) = ts {
+                        info.turn_started_at = Some(t);
+                    }
                 }
                 "exec_approval_request"
                 | "apply_patch_approval_request"
                 | "request_user_input"
                 | "elicitation_request" => {
-                    state = RolloutState::WaitingApproval;
+                    info.state = RolloutState::WaitingApproval;
                 }
                 "task_complete" | "turn_aborted" => {
-                    state = RolloutState::Idle;
+                    info.state = RolloutState::Idle;
                 }
                 _ => {}
             },
@@ -949,20 +1064,20 @@ fn classify_codex_rollout_tail(tail: &str) -> RolloutState {
                         .and_then(|v| v.as_str())
                         .unwrap_or("");
                     if name == "request_user_input" {
-                        state = RolloutState::WaitingApproval;
-                    } else if state == RolloutState::Idle {
-                        state = RolloutState::Running;
+                        info.state = RolloutState::WaitingApproval;
+                    } else if info.state == RolloutState::Idle {
+                        info.state = RolloutState::Running;
                     }
                 }
-                "function_call_output" if state == RolloutState::WaitingApproval => {
-                    state = RolloutState::Running;
+                "function_call_output" if info.state == RolloutState::WaitingApproval => {
+                    info.state = RolloutState::Running;
                 }
                 _ => {}
             },
             _ => {}
         }
     }
-    state
+    info
 }
 
 fn clean_chatgpt_title(primary: &str, secondary: &str, fallback: &str) -> String {
@@ -1316,18 +1431,27 @@ mod tests {
     #[test]
     fn classifies_codex_rollout_states() {
         let running = r#"
-{"type":"event_msg","payload":{"type":"task_complete"}}
-{"type":"event_msg","payload":{"type":"task_started"}}
-{"type":"event_msg","payload":{"type":"token_count"}}
+{"timestamp":"2027-01-01T04:00:00Z","type":"event_msg","payload":{"type":"task_complete"}}
+{"timestamp":"2027-01-01T04:05:00Z","type":"event_msg","payload":{"type":"task_started"}}
+{"timestamp":"2027-01-01T04:06:30Z","type":"event_msg","payload":{"type":"token_count"}}
 "#;
-        assert_eq!(classify_codex_rollout_tail(running), RolloutState::Running);
+        let info = classify_codex_rollout_tail(running);
+        assert_eq!(info.state, RolloutState::Running);
+        assert_eq!(
+            info.turn_started_at,
+            parse_rfc3339_to_epoch("2027-01-01T04:05:00Z")
+        );
+        assert_eq!(
+            info.last_event_at,
+            parse_rfc3339_to_epoch("2027-01-01T04:06:30Z")
+        );
 
         let waiting = r#"
 {"type":"event_msg","payload":{"type":"task_started"}}
 {"type":"event_msg","payload":{"type":"exec_approval_request"}}
 "#;
         assert_eq!(
-            classify_codex_rollout_tail(waiting),
+            classify_codex_rollout_tail(waiting).state,
             RolloutState::WaitingApproval
         );
 
@@ -1335,7 +1459,7 @@ mod tests {
 {"type":"event_msg","payload":{"type":"task_started"}}
 {"type":"event_msg","payload":{"type":"task_complete"}}
 "#;
-        assert_eq!(classify_codex_rollout_tail(idle), RolloutState::Idle);
+        assert_eq!(classify_codex_rollout_tail(idle).state, RolloutState::Idle);
     }
 
     #[test]

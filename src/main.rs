@@ -1,15 +1,21 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
+mod assets;
 mod monitor;
 mod navigator;
+mod settings;
 mod sqlite;
 mod task;
+mod theme;
 mod widget;
+mod window_win;
 
+use assets::OrbitAssets;
 use gpui::{
     App, AppContext, Application, Bounds, TitlebarOptions, WindowBounds, WindowOptions, px, size,
 };
 use monitor::MonitorMode;
+use settings::AppSettings;
 use std::path::PathBuf;
 use widget::Orbit;
 
@@ -23,28 +29,34 @@ fn parse_mode() -> MonitorMode {
 
 fn main() {
     let mode = parse_mode();
-    Application::new().run(move |cx: &mut App| {
-        cx.on_window_closed(|cx| {
-            if cx.windows().is_empty() {
-                cx.quit();
-            }
-        })
-        .detach();
+    let initial_settings = AppSettings::load();
 
-        let bounds = Bounds::centered(None, size(px(410.), px(440.)), cx);
-        cx.open_window(
-            WindowOptions {
-                titlebar: Some(TitlebarOptions {
-                    title: Some("Orbit".into()),
+    Application::new()
+        .with_assets(OrbitAssets)
+        .run(move |cx: &mut App| {
+            cx.on_window_closed(|cx| {
+                if cx.windows().is_empty() {
+                    cx.quit();
+                }
+            })
+            .detach();
+
+            let bounds = Bounds::centered(None, size(px(460.), px(560.)), cx);
+            let settings = initial_settings.clone();
+            cx.open_window(
+                WindowOptions {
+                    titlebar: Some(TitlebarOptions {
+                        title: Some("Orbit".into()),
+                        appears_transparent: true,
+                        traffic_light_position: None,
+                    }),
+                    window_bounds: Some(WindowBounds::Windowed(bounds)),
+                    window_min_size: Some(size(px(360.), px(340.))),
                     ..Default::default()
-                }),
-                window_bounds: Some(WindowBounds::Windowed(bounds)),
-                window_min_size: Some(size(px(340.), px(280.))),
-                ..Default::default()
-            },
-            move |_, cx| cx.new(|cx| Orbit::new(mode.clone(), cx)),
-        )
-        .expect("创建 Orbit 窗口失败");
-        cx.activate(true);
-    });
+                },
+                move |_, cx| cx.new(|cx| Orbit::new(mode.clone(), settings.clone(), cx)),
+            )
+            .expect("创建 Orbit 窗口失败");
+            cx.activate(true);
+        });
 }

@@ -14,13 +14,6 @@ impl Source {
             Self::Antigravity => "Antigravity",
         }
     }
-
-    pub fn accent_rgb(self) -> u32 {
-        match self {
-            Self::ChatGPT => 0x64dfbe,
-            Self::Antigravity => 0x9cafff,
-        }
-    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
@@ -35,13 +28,6 @@ impl Status {
         match self {
             Self::Running => "进行中",
             Self::Waiting => "待确认",
-        }
-    }
-
-    pub fn color_rgb(self) -> u32 {
-        match self {
-            Self::Running => 0x7ee4c6,
-            Self::Waiting => 0xffc582,
         }
     }
 
@@ -74,11 +60,32 @@ pub struct Task {
     pub title: String,
     pub status: Status,
     pub detail: Option<String>,
+    pub started_at: Option<i64>,
+    pub duration_secs: Option<u64>,
     pub updated_at: Option<i64>,
     pub target: Option<TaskTarget>,
 }
 
 impl Task {
+    /// Returns the task's usage/elapsed duration in seconds.
+    /// Running tasks tick live from `started_at`; waiting tasks report their recorded or elapsed span.
+    pub fn usage_duration_secs(&self, now_epoch: i64) -> Option<u64> {
+        match self.status {
+            Status::Running => self
+                .started_at
+                .map(|s| now_epoch.saturating_sub(s).max(0) as u64)
+                .or(self.duration_secs),
+            Status::Waiting => {
+                self.duration_secs
+                    .or_else(|| match (self.started_at, self.updated_at) {
+                        (Some(s), Some(u)) if u >= s => Some((u - s) as u64),
+                        (Some(s), None) => Some(now_epoch.saturating_sub(s).max(0) as u64),
+                        _ => None,
+                    })
+            }
+        }
+    }
+
     #[cfg(test)]
     pub fn url(&self) -> Option<&Url> {
         match self.target.as_ref() {
@@ -97,6 +104,10 @@ struct RawTask {
     url: Option<Url>,
     #[serde(default)]
     detail: Option<String>,
+    #[serde(default)]
+    started_at: Option<i64>,
+    #[serde(default)]
+    duration_secs: Option<u64>,
     #[serde(default)]
     conversation_id: Option<String>,
     #[serde(default)]
@@ -178,11 +189,25 @@ pub fn parse(text: &str) -> Result<Vec<Task>, String> {
                 .detail
                 .map(|s| s.trim().to_owned())
                 .filter(|s| !s.is_empty()),
+            started_at: raw.started_at,
+            duration_secs: raw.duration_secs,
             updated_at: None,
             target,
         });
     }
     Ok(tasks)
+}
+
+pub fn format_duration(secs: u64) -> String {
+    if secs < 60 {
+        format!("{secs}秒")
+    } else if secs < 3600 {
+        format!("{}分{:02}秒", secs / 60, secs % 60)
+    } else if secs < 86_400 {
+        format!("{}小时{:02}分", secs / 3600, (secs % 3600) / 60)
+    } else {
+        format!("{}天{}小时", secs / 86_400, (secs % 86_400) / 3600)
+    }
 }
 
 pub fn format_relative_time(updated_at: i64, now_epoch: i64) -> String {
@@ -247,5 +272,43 @@ mod tests {
         assert_eq!(format_relative_time(1000, 1180), "3 分钟前");
         assert_eq!(format_relative_time(1000, 8200), "2 小时前");
         assert_eq!(format_relative_time(1000, 200_000), "2 天前");
+    }
+
+    #[test]
+    fn formats_task_usage_durations() {
+        assert_eq!(format_duration(0), "0秒");
+        assert_eq!(format_duration(42), "42秒");
+        assert_eq!(format_duration(65), "1分05秒");
+        assert_eq!(format_duration(3_720), "1小时02分");
+        assert_eq!(format_duration(90_000), "1天1小时");
+    }
+
+    #[test]
+    fn computes_usage_duration_for_running_and_waiting_tasks() {
+        let running = Task {
+            id: "1".into(),
+            source: Source::Antigravity,
+            title: "Build".into(),
+            status: Status::Running,
+            detail: None,
+            started_at: Some(1000),
+            duration_secs: None,
+            updated_at: Some(1020),
+            target: None,
+        };
+        assert_eq!(running.usage_duration_secs(1185), Some(185));
+
+        let waiting = Task {
+            id: "2".into(),
+            source: Source::ChatGPT,
+            title: "Review".into(),
+            status: Status::Waiting,
+            detail: None,
+            started_at: Some(1000),
+            duration_secs: None,
+            updated_at: Some(1240),
+            target: None,
+        };
+        assert_eq!(waiting.usage_duration_secs(2000), Some(240));
     }
 }
