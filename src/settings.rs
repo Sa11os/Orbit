@@ -46,6 +46,8 @@ pub struct AppSettings {
     pub max_visible_tasks: Option<usize>,
     /// Whether to display elapsed/usage time for each task.
     pub show_task_duration: bool,
+    /// Whether to automatically check GitHub Releases for updates on startup and daily.
+    pub auto_check_updates: bool,
     /// Color theme preference.
     pub theme: ThemePreference,
 }
@@ -60,6 +62,7 @@ impl Default for AppSettings {
             locked_position: None,
             max_visible_tasks: Some(DEFAULT_VISIBLE_TASKS),
             show_task_duration: true,
+            auto_check_updates: true,
             theme: ThemePreference::Dark,
         }
     }
@@ -109,13 +112,17 @@ impl AppSettings {
     }
 }
 
-fn settings_path() -> Option<PathBuf> {
+pub fn app_data_dir() -> Option<PathBuf> {
     if let Some(local) = std::env::var_os("LOCALAPPDATA") {
-        return Some(PathBuf::from(local).join("Orbit").join("settings.json"));
+        return Some(PathBuf::from(local).join("Orbit"));
     }
     std::env::var_os("USERPROFILE")
         .or_else(|| std::env::var_os("HOME"))
-        .map(|home| PathBuf::from(home).join(".orbit").join("settings.json"))
+        .map(|home| PathBuf::from(home).join(".orbit"))
+}
+
+fn settings_path() -> Option<PathBuf> {
+    app_data_dir().map(|dir| dir.join("settings.json"))
 }
 
 #[cfg(test)]
@@ -162,6 +169,7 @@ mod tests {
             locked_position: Some((1420, 48)),
             max_visible_tasks: Some(5),
             show_task_duration: false,
+            auto_check_updates: false,
             theme: ThemePreference::Light,
         };
         expected.save_to(&path).unwrap();

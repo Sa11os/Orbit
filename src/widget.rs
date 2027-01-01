@@ -1,11 +1,12 @@
 use crate::monitor::{self, MonitorHandle, MonitorMode, MonitorSnapshot};
 use crate::navigator;
 use crate::settings::{
-    AppSettings, MAX_LOCK_OPACITY, MAX_VISIBLE_TASKS, MIN_LOCK_OPACITY, MIN_VISIBLE_TASKS,
+    self, AppSettings, MAX_LOCK_OPACITY, MAX_VISIBLE_TASKS, MIN_LOCK_OPACITY, MIN_VISIBLE_TASKS,
     ThemePreference,
 };
 use crate::task::{self, Source, Status, Task};
 use crate::theme::Palette;
+use crate::update::{self, UpdateManager, UpdateSchedule, UpdateState, UpdateStatus};
 use crate::window_win;
 use gpui::{
     AnyElement, Context, FontWeight, Hsla, MouseButton, Window, WindowControlArea, div, prelude::*,
@@ -33,6 +34,10 @@ struct Notice {
 pub struct Orbit {
     snapshot: MonitorSnapshot,
     monitor: MonitorHandle,
+    updater: UpdateManager,
+    update_state: UpdateState,
+    update_schedule: UpdateSchedule,
+    dismissed_update_version: Option<String>,
     settings: AppSettings,
     page: Page,
     filter: Option<Status>,
@@ -46,6 +51,10 @@ impl Orbit {
     pub fn new(mode: MonitorMode, settings: AppSettings, cx: &mut Context<Self>) -> Self {
         let (snapshot, monitor) = monitor::start(mode);
         let now_epoch = snapshot.updated_at_epoch;
+        let updater_root = settings::app_data_dir().unwrap_or_else(std::env::temp_dir);
+        let updater = UpdateManager::new(updater_root);
+        let mut update_schedule = UpdateSchedule::default();
+        update_schedule.set_enabled(settings.auto_check_updates, Instant::now(), true);
 
         cx.spawn(async move |this, cx| {
             let mut last_clock_tick = Instant::now();
@@ -82,6 +91,26 @@ impl Orbit {
                             board.now_epoch = next.updated_at_epoch;
                             board.snapshot = next;
                             changed = true;
+                        }
+
+                        let now_inst = Instant::now();
+                        while let Ok(next_update) = board.updater.rx.try_recv() {
+                            board.update_state = next_update;
+                            if board.update_schedule.observe(&board.update_state, now_inst)
+                                && let Some(rel) = &board.update_state.release
+                            {
+                                if board.dismissed_update_version.as_deref()
+                                    != Some(rel.version.as_str())
+                                {
+                                    board.dismissed_update_version = None;
+                                }
+                                board.set_notice(Ok(format!("发现新版本 v{}", rel.version)));
+                            }
+                            changed = true;
+                        }
+
+                        if board.update_schedule.take_due(now_inst) {
+                            board.updater.check();
                         }
 
                         if let Some(notice) = &board.notice
@@ -127,6 +156,10 @@ impl Orbit {
         Self {
             snapshot,
             monitor,
+            updater,
+            update_state: UpdateState::default(),
+            update_schedule,
+            dismissed_update_version: None,
             settings,
             page: Page::Tasks,
             filter: None,
@@ -250,6 +283,47 @@ impl Orbit {
         self.persist_settings();
     }
 
+    fn toggle_auto_check_updates(&mut self) {
+        let next = !self.settings.auto_check_updates;
+        self.settings.auto_check_updates = next;
+        self.update_schedule
+            .set_enabled(next, Instant::now(), false);
+        self.persist_settings();
+    }
+
+    fn check_for_updates(&mut self) {
+        self.updater.check();
+    }
+
+    fn download_update(&mut self) {
+        if let Err(err) = self.updater.download() {
+            self.set_notice(Err(err));
+        }
+    }
+
+    fn cancel_update_download(&mut self) {
+        self.updater.cancel();
+    }
+
+    fn install_update(&mut self) {
+        match self.updater.install() {
+            Ok(()) => self.set_notice(Ok("正在启动更新安装向导…".to_owned())),
+            Err(err) => self.set_notice(Err(err)),
+        }
+    }
+
+    fn open_update_folder(&mut self) {
+        if let Err(err) = self.updater.open_folder() {
+            self.set_notice(Err(err));
+        }
+    }
+
+    fn open_release_page(&mut self) {
+        if let Err(err) = self.updater.open_release_page() {
+            self.set_notice(Err(err));
+        }
+    }
+
     fn set_theme(&mut self, pref: ThemePreference) {
         self.settings.theme = pref;
         window_win::apply_window_chrome(self.is_dark_theme());
@@ -258,6 +332,8 @@ impl Orbit {
 
     fn reset_settings(&mut self) {
         self.settings = AppSettings::default();
+        self.update_schedule
+            .set_enabled(self.settings.auto_check_updates, Instant::now(), true);
         self.sync_native_chrome();
         self.persist_settings();
         self.set_notice(Ok("已恢复默认设置".to_owned()));
@@ -806,13 +882,111 @@ impl Orbit {
     fn render_tasks_page(&self, p: Palette, tasks: &[Task], cx: &mut Context<Self>) -> AnyElement {
         let running_count = tasks.iter().filter(|t| t.status == Status::Running).count();
         let waiting_count = tasks.iter().filter(|t| t.status == Status::Waiting).count();
-        let total_usage_secs: u64 = tasks
-            .iter()
-            .filter_map(|t| t.usage_duration_secs(self.now_epoch))
-            .sum();
-        let has_any_duration = tasks
-            .iter()
-            .any(|t| t.usage_duration_secs(self.now_epoch).is_some());
+
+        let update_banner = (!self.settings.screen_locked)
+            .then(|| {
+                let rel = self.update_state.release.as_ref()?;
+                if !matches!(
+                    self.update_state.status,
+                    UpdateStatus::Available | UpdateStatus::Downloaded
+                ) {
+                    return None;
+                }
+                if self.dismissed_update_version.as_deref() == Some(rel.version.as_str()) {
+                    return None;
+                }
+                let ver = rel.version.clone();
+                let ready = self.update_state.status == UpdateStatus::Downloaded;
+                Some(
+                    div()
+                        .flex_shrink_0()
+                        .mx(px(14.0))
+                        .mt(px(10.0))
+                        .px(px(11.0))
+                        .py(px(7.0))
+                        .rounded(px(6.0))
+                        .bg(p.accent_tint)
+                        .border_1()
+                        .border_color(p.accent.opacity(0.4))
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(8.0))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .flex()
+                                .items_center()
+                                .gap(px(6.0))
+                                .child(icon("icons/sparkles.svg", 13.0, p.accent))
+                                .child(
+                                    div()
+                                        .min_w_0()
+                                        .truncate()
+                                        .text_size(px(12.0))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(p.ink)
+                                        .child(if ready {
+                                            format!("v{ver} 安装包已就绪")
+                                        } else {
+                                            format!("发现新版本 v{ver}")
+                                        }),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .flex()
+                                .items_center()
+                                .gap(px(5.0))
+                                .child(
+                                    div()
+                                        .id("banner-open-update")
+                                        .cursor_pointer()
+                                        .h(px(22.0))
+                                        .px(px(8.0))
+                                        .rounded(px(4.0))
+                                        .bg(p.accent)
+                                        .flex()
+                                        .items_center()
+                                        .text_size(px(11.0))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(p.on_accent)
+                                        .hover(move |s| s.bg(p.accent.opacity(0.88)))
+                                        .on_click(cx.listener(|board, _, _, cx| {
+                                            board.page = Page::Settings;
+                                            cx.notify();
+                                        }))
+                                        .child(if ready {
+                                            "立即安装"
+                                        } else {
+                                            "查看更新"
+                                        }),
+                                )
+                                .child(
+                                    div()
+                                        .id("banner-dismiss-update")
+                                        .cursor_pointer()
+                                        .h(px(22.0))
+                                        .px(px(7.0))
+                                        .rounded(px(4.0))
+                                        .bg(p.control)
+                                        .flex()
+                                        .items_center()
+                                        .text_size(px(11.0))
+                                        .text_color(p.ink_2)
+                                        .hover(move |s| s.bg(p.control_hover).text_color(p.ink))
+                                        .on_click(cx.listener(move |board, _, _, cx| {
+                                            board.dismissed_update_version = Some(ver.clone());
+                                            cx.notify();
+                                        }))
+                                        .child("稍后"),
+                                ),
+                        ),
+                )
+            })
+            .flatten();
 
         let vitals = div()
             .flex_shrink_0()
@@ -839,20 +1013,6 @@ impl Orbit {
                 waiting_count.to_string(),
                 self.filter == Some(Status::Waiting),
                 Some(Some(Status::Waiting)),
-                cx,
-            ))
-            .child(self.vital_card(
-                "vital-duration",
-                p,
-                p.accent,
-                "累计用时",
-                if has_any_duration {
-                    task::format_duration(total_usage_secs)
-                } else {
-                    "—".to_owned()
-                },
-                false,
-                None,
                 cx,
             ));
 
@@ -897,7 +1057,7 @@ impl Orbit {
                 div()
                     .text_color(p.ink_3)
                     .child(if self.settings.show_task_duration {
-                        "使用时间 · 状态"
+                        "本次用时 · 状态"
                     } else {
                         "状态"
                     }),
@@ -1003,6 +1163,7 @@ impl Orbit {
             .min_h_0()
             .flex()
             .flex_col()
+            .children(update_banner)
             .child(vitals)
             .child(workspace_card)
             .into_any_element()
@@ -1521,6 +1682,18 @@ impl Orbit {
             );
         }
 
+        let auto_update_switch = self.toggle_switch(
+            "toggle-auto-update",
+            p,
+            self.settings.auto_check_updates,
+            cx.listener(|board, _, _, cx| {
+                board.toggle_auto_check_updates();
+                cx.notify();
+            }),
+        );
+
+        let update_card = self.render_update_card(p, cx);
+
         div()
             .id("settings-scroll")
             .flex_1()
@@ -1543,8 +1716,8 @@ impl Orbit {
             .child(setting_card(
                 p,
                 "icons/clock.svg",
-                "显示任务使用时间",
-                "在任务卡片右侧显示运行耗时或已完成用时",
+                "显示本次任务用时",
+                "在任务卡片右侧显示当前单次任务的运行或完成耗时",
                 Some(duration_switch),
                 None,
             ))
@@ -1589,7 +1762,313 @@ impl Orbit {
                 Some(theme_segment.into_any_element()),
                 None,
             ))
+            .child(div().pt(px(4.0)).child(section_heading(p, "软件更新")))
+            .child(setting_card(
+                p,
+                "icons/sparkles.svg",
+                "自动检查更新",
+                "启动时及运行期间每 24 小时检查 GitHub 最新正式版",
+                Some(auto_update_switch),
+                None,
+            ))
+            .child(update_card)
             .into_any_element()
+    }
+
+    fn render_update_card(&self, p: Palette, cx: &mut Context<Self>) -> AnyElement {
+        let u = &self.update_state;
+        let current = &u.current_version;
+        let subtitle = match u.status {
+            UpdateStatus::Idle => format!("当前版本 v{current} · 点击检查 GitHub 最新正式版"),
+            UpdateStatus::Checking => format!("当前版本 v{current} · 正在连接 GitHub 检查更新…"),
+            UpdateStatus::UpToDate => format!("当前版本 v{current} · 已是最新正式版"),
+            UpdateStatus::Available => {
+                if let Some(rel) = &u.release {
+                    let size_hint = if rel.asset_size > 0 {
+                        format!("（{}）", update::format_bytes(rel.asset_size))
+                    } else {
+                        String::new()
+                    };
+                    format!("当前 v{current} → 发现新版本 v{}{size_hint}", rel.version)
+                } else {
+                    format!("当前版本 v{current} · 发现可用更新")
+                }
+            }
+            UpdateStatus::Downloading => {
+                let pct = if u.total > 0 {
+                    ((u.downloaded as f64 / u.total as f64) * 100.0).min(100.0)
+                } else {
+                    0.0
+                };
+                if u.total > 0 {
+                    format!(
+                        "正在下载 {:.0}% · {} / {} · {}",
+                        pct,
+                        update::format_bytes(u.downloaded),
+                        update::format_bytes(u.total),
+                        update::format_speed(u.speed_bps)
+                    )
+                } else {
+                    format!(
+                        "正在下载 {} · {}",
+                        update::format_bytes(u.downloaded),
+                        update::format_speed(u.speed_bps)
+                    )
+                }
+            }
+            UpdateStatus::Downloaded => {
+                let ver = u
+                    .release
+                    .as_ref()
+                    .map(|r| format!("v{}", r.version))
+                    .unwrap_or_else(|| "新版".to_owned());
+                let badge = if u.verified {
+                    "SHA-256 校验通过"
+                } else {
+                    "下载完成"
+                };
+                format!("{ver} 安装包已就绪（{badge}）")
+            }
+            UpdateStatus::Error => format!("当前版本 v{current} · 更新操作遇到问题"),
+        };
+
+        let mut body = div()
+            .w_full()
+            .pt(px(10.0))
+            .pl(px(34.0))
+            .flex()
+            .flex_col()
+            .gap(px(8.0));
+
+        if u.status == UpdateStatus::Downloading {
+            let ratio = if u.total > 0 {
+                (u.downloaded as f32 / u.total as f32).clamp(0.02, 1.0)
+            } else {
+                0.25
+            };
+            body = body.child(
+                div()
+                    .w_full()
+                    .h(px(5.0))
+                    .rounded_full()
+                    .bg(p.control)
+                    .overflow_hidden()
+                    .child(
+                        div()
+                            .h_full()
+                            .w(gpui::relative(ratio))
+                            .rounded_full()
+                            .bg(p.accent),
+                    ),
+            );
+        }
+
+        if let Some(err) = &u.error {
+            body = body.child(
+                div()
+                    .px(px(9.0))
+                    .py(px(6.0))
+                    .rounded(px(5.0))
+                    .bg(p.control)
+                    .border_1()
+                    .border_color(p.danger.opacity(0.45))
+                    .text_size(px(11.0))
+                    .text_color(p.danger)
+                    .child(err.clone()),
+            );
+        }
+
+        let action_btn = |id: &'static str,
+                          label: &'static str,
+                          primary: bool,
+                          on_click: Box<
+            dyn Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App) + 'static,
+        >| {
+            div()
+                .id(id)
+                .cursor_pointer()
+                .h(px(26.0))
+                .px(px(10.0))
+                .rounded(px(5.0))
+                .bg(if primary { p.accent } else { p.control })
+                .border_1()
+                .border_color(if primary { p.accent } else { p.stroke })
+                .flex()
+                .items_center()
+                .gap(px(5.0))
+                .text_size(px(12.0))
+                .font_weight(if primary {
+                    FontWeight::MEDIUM
+                } else {
+                    FontWeight::NORMAL
+                })
+                .text_color(if primary { p.on_accent } else { p.ink })
+                .hover(move |s| {
+                    s.bg(if primary {
+                        p.accent.opacity(0.88)
+                    } else {
+                        p.control_hover
+                    })
+                })
+                .active(move |s| {
+                    s.bg(if primary {
+                        p.accent.opacity(0.76)
+                    } else {
+                        p.press
+                    })
+                })
+                .on_click(move |ev, win, cx| on_click(ev, win, cx))
+                .child(label)
+        };
+
+        let mut actions = div().flex().flex_wrap().items_center().gap(px(6.0));
+        match u.status {
+            UpdateStatus::Checking => {
+                actions = actions.child(
+                    div()
+                        .h(px(26.0))
+                        .px(px(10.0))
+                        .rounded(px(5.0))
+                        .bg(p.control)
+                        .border_1()
+                        .border_color(p.stroke)
+                        .flex()
+                        .items_center()
+                        .text_size(px(12.0))
+                        .text_color(p.ink_3)
+                        .child("正在检查…"),
+                );
+            }
+            UpdateStatus::Available => {
+                actions = actions
+                    .child(action_btn(
+                        "update-download",
+                        "下载安装包",
+                        true,
+                        Box::new(cx.listener(|board, _, _, cx| {
+                            board.download_update();
+                            cx.notify();
+                        })),
+                    ))
+                    .child(action_btn(
+                        "update-recheck",
+                        "重新检查",
+                        false,
+                        Box::new(cx.listener(|board, _, _, cx| {
+                            board.check_for_updates();
+                            cx.notify();
+                        })),
+                    ))
+                    .child(action_btn(
+                        "update-open-page",
+                        "GitHub 发布页",
+                        false,
+                        Box::new(cx.listener(|board, _, _, cx| {
+                            board.open_release_page();
+                            cx.notify();
+                        })),
+                    ));
+            }
+            UpdateStatus::Downloading => {
+                actions = actions.child(action_btn(
+                    "update-cancel",
+                    "取消下载",
+                    false,
+                    Box::new(cx.listener(|board, _, _, cx| {
+                        board.cancel_update_download();
+                        cx.notify();
+                    })),
+                ));
+            }
+            UpdateStatus::Downloaded => {
+                actions = actions
+                    .child(action_btn(
+                        "update-install",
+                        "立即安装更新",
+                        true,
+                        Box::new(cx.listener(|board, _, _, cx| {
+                            board.install_update();
+                            cx.notify();
+                        })),
+                    ))
+                    .child(action_btn(
+                        "update-open-folder",
+                        "打开下载目录",
+                        false,
+                        Box::new(cx.listener(|board, _, _, cx| {
+                            board.open_update_folder();
+                            cx.notify();
+                        })),
+                    ))
+                    .child(action_btn(
+                        "update-recheck",
+                        "重新检查",
+                        false,
+                        Box::new(cx.listener(|board, _, _, cx| {
+                            board.check_for_updates();
+                            cx.notify();
+                        })),
+                    ));
+            }
+            UpdateStatus::Idle | UpdateStatus::UpToDate | UpdateStatus::Error => {
+                actions = actions
+                    .child(action_btn(
+                        "update-check",
+                        "检查更新",
+                        true,
+                        Box::new(cx.listener(|board, _, _, cx| {
+                            board.check_for_updates();
+                            cx.notify();
+                        })),
+                    ))
+                    .child(action_btn(
+                        "update-open-page",
+                        "GitHub 发布页",
+                        false,
+                        Box::new(cx.listener(|board, _, _, cx| {
+                            board.open_release_page();
+                            cx.notify();
+                        })),
+                    ));
+            }
+        }
+        body = body.child(actions);
+
+        if let Some(rel) = &u.release
+            && !rel.notes.is_empty()
+        {
+            let preview: String = rel.notes.lines().take(12).collect::<Vec<_>>().join("\n");
+            body = body.child(
+                div()
+                    .w_full()
+                    .px(px(10.0))
+                    .py(px(8.0))
+                    .rounded(px(5.0))
+                    .bg(p.control)
+                    .border_1()
+                    .border_color(p.stroke)
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.0))
+                    .child(
+                        div()
+                            .text_size(px(11.0))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(p.ink)
+                            .child(format!("{} 更新说明", rel.name)),
+                    )
+                    .child(div().text_size(px(11.0)).text_color(p.ink_2).child(preview)),
+            );
+        }
+
+        setting_card(
+            p,
+            "icons/download.svg",
+            "GitHub 检查更新与安装",
+            &subtitle,
+            None,
+            Some(body.into_any_element()),
+        )
     }
 
     fn toggle_switch(
@@ -1634,7 +2113,7 @@ impl Orbit {
             .into_any_element()
     }
 
-    fn render_status_bar(&self, p: Palette) -> AnyElement {
+    fn render_status_bar(&self, p: Palette, cx: &mut Context<Self>) -> AnyElement {
         let (left_text, left_color) = match &self.notice {
             Some(n) if n.is_error => (n.text.clone(), p.danger),
             Some(n) => (n.text.clone(), p.ok),
@@ -1651,6 +2130,53 @@ impl Orbit {
         } else {
             None
         };
+
+        let update_badge = self
+            .update_state
+            .release
+            .as_ref()
+            .filter(|_| {
+                matches!(
+                    self.update_state.status,
+                    UpdateStatus::Available | UpdateStatus::Downloaded
+                )
+            })
+            .map(|r| {
+                if self.update_state.status == UpdateStatus::Downloaded {
+                    "更新就绪".to_owned()
+                } else {
+                    format!("新版本 v{}", r.version)
+                }
+            });
+
+        let version_btn = div()
+            .id("status-version")
+            .flex()
+            .items_center()
+            .gap(px(5.0))
+            .when(!self.settings.screen_locked, |el| {
+                el.cursor_pointer()
+                    .px(px(4.0))
+                    .py(px(1.0))
+                    .rounded(px(3.0))
+                    .hover(move |s| s.bg(p.hover_strong).text_color(p.ink))
+                    .on_click(cx.listener(|board, _, _, cx| {
+                        board.page = Page::Settings;
+                        cx.notify();
+                    }))
+            })
+            .child(format!("v{}", env!("CARGO_PKG_VERSION")))
+            .when_some(update_badge, |el, label| {
+                el.child(
+                    div()
+                        .px(px(5.0))
+                        .py(px(0.5))
+                        .rounded(px(3.0))
+                        .bg(p.accent_tint)
+                        .text_color(p.accent)
+                        .child(label),
+                )
+            });
 
         div()
             .h(px(28.0))
@@ -1698,7 +2224,7 @@ impl Orbit {
                     .items_center()
                     .gap(px(8.0))
                     .text_color(p.ink_3)
-                    .child(format!("v{}", env!("CARGO_PKG_VERSION")))
+                    .child(version_btn)
                     .child(
                         div()
                             .flex()
@@ -1730,10 +2256,11 @@ fn setting_card(
     p: Palette,
     glyph: &'static str,
     title: &'static str,
-    desc: &'static str,
+    desc: &str,
     right_control: Option<AnyElement>,
     below_body: Option<AnyElement>,
 ) -> AnyElement {
+    let desc_owned = desc.to_owned();
     div()
         .flex_none()
         .px(px(14.0))
@@ -1780,7 +2307,12 @@ fn setting_card(
                                         .text_color(p.ink)
                                         .child(title),
                                 )
-                                .child(div().text_size(px(11.0)).text_color(p.ink_2).child(desc)),
+                                .child(
+                                    div()
+                                        .text_size(px(11.0))
+                                        .text_color(p.ink_2)
+                                        .child(desc_owned),
+                                ),
                         ),
                 )
                 .children(right_control),
@@ -1820,6 +2352,6 @@ impl Render for Orbit {
             .child(self.render_titlebar(p, window, cx))
             .child(self.render_page_bar(p, tasks, cx))
             .child(body)
-            .child(self.render_status_bar(p))
+            .child(self.render_status_bar(p, cx))
     }
 }

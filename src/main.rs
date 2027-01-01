@@ -7,6 +7,7 @@ mod settings;
 mod sqlite;
 mod task;
 mod theme;
+mod update;
 mod widget;
 mod window_win;
 

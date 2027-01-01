@@ -167,6 +167,7 @@ fn watch_targets(mode: &MonitorMode) -> Vec<(PathBuf, bool)> {
             vec![
                 (agy.clone(), false),
                 (agy.join("annotations"), false),
+                (agy.join("brain"), true),
                 (codex.clone(), false),
                 (codex.join("sqlite"), false),
                 (codex.join("sessions"), true),
@@ -392,9 +393,7 @@ fn scan_antigravity(agy_root: &Path, now: i64) -> (bool, Vec<Task>) {
             continue;
         }
 
-        let updated_at = parse_rfc3339_to_epoch(&row.last_modified_time);
-        let started_at = parse_rfc3339_to_epoch(&row.last_user_input_time)
-            .filter(|&ts| ts > 0 && updated_at.is_none_or(|u| ts <= u + 5));
+        let db_updated_at = parse_rfc3339_to_epoch(&row.last_modified_time);
         let is_active = row.not_fully_idle != 0
             || matches!(
                 row.status.as_str(),
@@ -403,13 +402,26 @@ fn scan_antigravity(agy_root: &Path, now: i64) -> (bool, Vec<Task>) {
                     | "CASCADE_RUN_STATUS_CANCELING"
             );
 
+        let transcript_path = brain_dir
+            .join(&row.conversation_id)
+            .join(".system_generated")
+            .join("logs")
+            .join("transcript.jsonl");
+        let transcript_info = if is_active
+            || db_updated_at.is_some_and(|lmt| now.saturating_sub(lmt) <= UNREAD_RECENCY_SECS)
+        {
+            inspect_antigravity_transcript(&transcript_path)
+        } else {
+            AgyTranscriptInfo::default()
+        };
+
+        let updated_at = match (db_updated_at, transcript_info.last_event_at) {
+            (Some(a), Some(b)) => Some(a.max(b)),
+            (a, b) => a.or(b),
+        };
+
         let classified = if is_active {
-            let transcript = brain_dir
-                .join(&row.conversation_id)
-                .join(".system_generated")
-                .join("logs")
-                .join("transcript.jsonl");
-            if antigravity_transcript_waiting(&transcript) {
+            if transcript_info.waiting {
                 Some((Status::Waiting, Some("等待回复或确认".to_owned())))
             } else {
                 Some((Status::Running, None))
@@ -433,10 +445,19 @@ fn scan_antigravity(agy_root: &Path, now: i64) -> (bool, Vec<Task>) {
             continue;
         };
 
+        // Prefer the latest explicit USER_INPUT timestamp from transcript.jsonl (exact start of the
+        // current message/turn), because conversation_summaries.db's last_user_input_time lags
+        // behind while the new turn is still running.
+        let started_at = transcript_info.turn_started_at.or_else(|| {
+            parse_rfc3339_to_epoch(&row.last_user_input_time)
+                .filter(|&ts| ts > 0 && updated_at.is_none_or(|u| ts <= u + 5))
+        });
+
         let duration_secs = match status {
             Status::Running => None,
             Status::Waiting => {
-                started_at.and_then(|s| updated_at.filter(|&u| u >= s).map(|u| (u - s) as u64))
+                let end_ts = transcript_info.last_event_at.or(updated_at);
+                started_at.and_then(|s| end_ts.filter(|&u| u >= s).map(|u| (u - s) as u64))
             }
         };
 
@@ -567,31 +588,96 @@ fn extract_pbtxt_string(text: &str, field: &str) -> Option<String> {
     None
 }
 
-fn antigravity_transcript_waiting(path: &Path) -> bool {
-    let Some(tail) = read_file_tail(path, 16 * 1024) else {
-        return false;
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct AgyTranscriptInfo {
+    waiting: bool,
+    turn_started_at: Option<i64>,
+    last_event_at: Option<i64>,
+}
+
+fn inspect_antigravity_transcript(path: &Path) -> AgyTranscriptInfo {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return AgyTranscriptInfo::default();
     };
-    let Some(last_line) = tail.lines().rev().find(|l| !l.trim().is_empty()) else {
-        return false;
-    };
-    let Ok(val) = serde_json::from_str::<serde_json::Value>(last_line) else {
-        return false;
-    };
-    if let Some(status) = val.get("status").and_then(|v| v.as_str()) {
-        let upper = status.to_ascii_uppercase();
-        if upper.contains("WAITING") || upper.contains("APPROVAL") {
-            return true;
+    let file_len = meta.len();
+    if file_len == 0 {
+        return AgyTranscriptInfo::default();
+    }
+
+    let windows: [u64; 5] = [
+        64 * 1024,
+        256 * 1024,
+        1024 * 1024,
+        4 * 1024 * 1024,
+        file_len,
+    ];
+    let mut best = AgyTranscriptInfo::default();
+    for max_bytes in windows {
+        let Some(tail) = read_file_tail(path, max_bytes) else {
+            break;
+        };
+        best = parse_antigravity_transcript_tail(&tail);
+        if best.turn_started_at.is_some() || max_bytes >= file_len {
+            break;
         }
     }
-    if val.get("type").and_then(|v| v.as_str()) == Some("PLANNER_RESPONSE")
-        && let Some(calls) = val.get("tool_calls").and_then(|v| v.as_array())
-        && calls
-            .iter()
-            .any(|c| c.get("name").and_then(|n| n.as_str()) == Some("ask_question"))
-    {
-        return true;
+    best
+}
+
+fn parse_antigravity_transcript_tail(tail: &str) -> AgyTranscriptInfo {
+    let mut info = AgyTranscriptInfo::default();
+    let mut last_val: Option<serde_json::Value> = None;
+
+    for line in tail.lines() {
+        let trimmed = line.trim();
+        if !trimmed.starts_with('{') {
+            continue;
+        }
+        let Ok(val) = serde_json::from_str::<serde_json::Value>(trimmed) else {
+            continue;
+        };
+        let ts = val
+            .get("created_at")
+            .and_then(|v| v.as_str())
+            .and_then(parse_rfc3339_to_epoch);
+        if let Some(t) = ts {
+            info.last_event_at = Some(info.last_event_at.map_or(t, |cur| cur.max(t)));
+        }
+
+        let is_user_input = val.get("type").and_then(|v| v.as_str()) == Some("USER_INPUT");
+        if is_user_input {
+            let source = val.get("source").and_then(|v| v.as_str());
+            let content = val.get("content").and_then(|v| v.as_str()).unwrap_or("");
+            let is_explicit = match source {
+                Some("USER_EXPLICIT") => true,
+                Some(_) => false,
+                None => !content.contains("<SYSTEM_MESSAGE>"),
+            };
+            if is_explicit && let Some(t) = ts {
+                info.turn_started_at = Some(t);
+            }
+        }
+        last_val = Some(val);
     }
-    false
+
+    if let Some(val) = last_val {
+        if let Some(status) = val.get("status").and_then(|v| v.as_str()) {
+            let upper = status.to_ascii_uppercase();
+            if upper.contains("WAITING") || upper.contains("APPROVAL") {
+                info.waiting = true;
+            }
+        }
+        if val.get("type").and_then(|v| v.as_str()) == Some("PLANNER_RESPONSE")
+            && let Some(calls) = val.get("tool_calls").and_then(|v| v.as_array())
+            && calls
+                .iter()
+                .any(|c| c.get("name").and_then(|n| n.as_str()) == Some("ask_question"))
+        {
+            info.waiting = true;
+        }
+    }
+
+    info
 }
 
 // ============================================================================
@@ -602,7 +688,6 @@ struct CatalogEntry {
     host_id: String,
     display_title: String,
     source_kind: String,
-    source_created_at: i64,
     source_updated_at: i64,
     chatgpt_async_status: Option<i64>,
     missing_candidate: i64,
@@ -614,7 +699,6 @@ struct StateThreadRow {
     name: Option<String>,
     title: String,
     rollout_path: String,
-    created_at: i64,
     updated_at: i64,
     first_unread_turn: Option<String>,
 }
@@ -657,7 +741,7 @@ fn scan_chatgpt(codex_root: &Path, now: i64) -> (bool, Vec<Task>) {
         connected = true;
 
         if let Ok(rows) = db.query(
-            "SELECT thread_id, host_id, display_title, source_kind, source_created_at, \
+            "SELECT thread_id, host_id, display_title, source_kind, \
                     source_updated_at, chatgpt_async_status, missing_candidate, conversation_origin \
              FROM local_thread_catalog \
              ORDER BY source_updated_at DESC \
@@ -669,15 +753,12 @@ fn scan_chatgpt(codex_root: &Path, now: i64) -> (bool, Vec<Task>) {
                         host_id: row.text(1),
                         display_title: row.text(2),
                         source_kind: row.text(3),
-                        source_created_at: normalize_unix_secs(
+                        source_updated_at: normalize_unix_secs(
                             row.opt_f64(4).unwrap_or(0.0) as i64,
                         ),
-                        source_updated_at: normalize_unix_secs(
-                            row.opt_f64(5).unwrap_or(0.0) as i64,
-                        ),
-                        chatgpt_async_status: row.opt_i64(6),
-                        missing_candidate: row.i64(7),
-                        conversation_origin: row.opt_text(8),
+                        chatgpt_async_status: row.opt_i64(5),
+                        missing_candidate: row.i64(6),
+                        conversation_origin: row.opt_text(7),
                     },
                 )
             },
@@ -763,7 +844,7 @@ fn scan_chatgpt(codex_root: &Path, now: i64) -> (bool, Vec<Task>) {
         connected = true;
 
         if let Ok(rows) = db.query(
-            "SELECT t.id, t.name, t.title, t.rollout_path, t.created_at, t.updated_at, r.first_unread_turn \
+            "SELECT t.id, t.name, t.title, t.rollout_path, t.updated_at, r.first_unread_turn \
              FROM threads t \
              LEFT JOIN thread_read_receipts r ON t.id = r.thread_id \
              WHERE t.archived = 0 \
@@ -775,9 +856,8 @@ fn scan_chatgpt(codex_root: &Path, now: i64) -> (bool, Vec<Task>) {
                 name: row.opt_text(1),
                 title: row.text(2),
                 rollout_path: row.text(3),
-                created_at: normalize_unix_secs(row.i64(4)),
-                updated_at: normalize_unix_secs(row.i64(5)),
-                first_unread_turn: row.opt_text(6),
+                updated_at: normalize_unix_secs(row.i64(4)),
+                first_unread_turn: row.opt_text(5),
             },
         ) {
             for (idx, row) in rows.into_iter().enumerate() {
@@ -833,9 +913,13 @@ fn scan_chatgpt(codex_root: &Path, now: i64) -> (bool, Vec<Task>) {
                         &row.title,
                     );
                     let target = build_chatgpt_target(&row.id, cat);
-                    let started_at = rollout_info
-                        .and_then(|i| i.turn_started_at)
-                        .or_else(|| (row.created_at > 0).then_some(row.created_at));
+                    // Only use the current single turn's start timestamp — never fall back to the
+                    // conversation's initial `created_at`.
+                    let started_at = rollout_info.and_then(|i| i.turn_started_at).or_else(|| {
+                        (status == Status::Running)
+                            .then(|| active_turn_ids.get(&row.id).copied())
+                            .flatten()
+                    });
                     let duration_secs = match status {
                         Status::Running => None,
                         Status::Waiting => {
@@ -905,7 +989,6 @@ fn scan_chatgpt(codex_root: &Path, now: i64) -> (bool, Vec<Task>) {
         {
             let title = clean_chatgpt_title(&cat.display_title, "", "ChatGPT 异步任务");
             let target = build_chatgpt_target(tid, Some(cat));
-            let started_at = (cat.source_created_at > 0).then_some(cat.source_created_at);
             tasks_by_id.insert(
                 tid.clone(),
                 Task {
@@ -914,7 +997,7 @@ fn scan_chatgpt(codex_root: &Path, now: i64) -> (bool, Vec<Task>) {
                     title,
                     status: Status::Running,
                     detail: Some("云端异步执行".to_owned()),
-                    started_at,
+                    started_at: None,
                     duration_secs: None,
                     updated_at: Some(cat.source_updated_at),
                     target: Some(target),
@@ -967,10 +1050,6 @@ fn scan_chatgpt(codex_root: &Path, now: i64) -> (bool, Vec<Task>) {
             "待查看会话",
         );
         let target = build_chatgpt_target(&tid, cat);
-        let started_at = cat
-            .map(|c| c.source_created_at)
-            .filter(|&t| t > 0 && created >= t && created - t <= 86_400);
-        let duration_secs = started_at.map(|s| (created - s) as u64);
         tasks_by_id.insert(
             tid.clone(),
             Task {
@@ -979,8 +1058,8 @@ fn scan_chatgpt(codex_root: &Path, now: i64) -> (bool, Vec<Task>) {
                 title,
                 status: Status::Waiting,
                 detail: Some("有未读通知".to_owned()),
-                started_at,
-                duration_secs,
+                started_at: None,
+                duration_secs: None,
                 updated_at: Some(created),
                 target: Some(target),
             },
@@ -1007,14 +1086,45 @@ fn build_chatgpt_target(thread_id: &str, cat: Option<&CatalogEntry>) -> TaskTarg
 }
 
 fn inspect_codex_rollout(path: &Path) -> RolloutInfo {
-    let Some(tail) = read_file_tail(path, 32 * 1024) else {
+    let Ok(meta) = std::fs::metadata(path) else {
         return RolloutInfo::default();
     };
-    classify_codex_rollout_tail(&tail)
+    let file_len = meta.len();
+    if file_len == 0 {
+        return RolloutInfo::default();
+    }
+
+    // Progressively widen the tail window so long tool-heavy turns still locate the exact
+    // current-turn `task_started` / `user_message` boundary without reading entire multi-MB files
+    // on short turns.
+    let windows: [u64; 6] = [
+        64 * 1024,
+        256 * 1024,
+        1024 * 1024,
+        4 * 1024 * 1024,
+        16 * 1024 * 1024,
+        file_len,
+    ];
+    let mut best = RolloutInfo::default();
+    for max_bytes in windows {
+        let Some(tail) = read_file_tail(path, max_bytes) else {
+            break;
+        };
+        best = classify_codex_rollout_tail(&tail, max_bytes >= file_len);
+        if best.turn_started_at.is_some() || max_bytes >= file_len {
+            break;
+        }
+    }
+    best
 }
 
-fn classify_codex_rollout_tail(tail: &str) -> RolloutInfo {
+fn classify_codex_rollout_tail(tail: &str, reached_file_start: bool) -> RolloutInfo {
     let mut info = RolloutInfo::default();
+    let mut explicit_turn_started_at: Option<i64> = None;
+    let mut current_turn_id: Option<String> = None;
+    let mut current_turn_first_ts: Option<i64> = None;
+    let mut saw_earlier_turn = false;
+
     for line in tail.lines() {
         let trimmed = line.trim();
         if !trimmed.starts_with('{') {
@@ -1038,12 +1148,28 @@ fn classify_codex_rollout_tail(tail: &str) -> RolloutInfo {
             .and_then(|v| v.as_str())
             .unwrap_or("");
 
+        if let Some(tid) = payload
+            .and_then(|p| p.get("turn_id").or_else(|| p.get("root_turn_id")))
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+        {
+            if current_turn_id.as_deref() != Some(tid) {
+                if current_turn_id.is_some() {
+                    saw_earlier_turn = true;
+                }
+                current_turn_id = Some(tid.to_owned());
+                current_turn_first_ts = ts;
+            } else if current_turn_first_ts.is_none() {
+                current_turn_first_ts = ts;
+            }
+        }
+
         match top_type {
             "event_msg" => match ptype {
                 "task_started" | "turn_started" | "user_message" => {
                     info.state = RolloutState::Running;
                     if let Some(t) = ts {
-                        info.turn_started_at = Some(t);
+                        explicit_turn_started_at = Some(t);
                     }
                 }
                 "exec_approval_request"
@@ -1058,6 +1184,14 @@ fn classify_codex_rollout_tail(tail: &str) -> RolloutInfo {
                 _ => {}
             },
             "response_item" => match ptype {
+                "message"
+                    if payload.and_then(|p| p.get("role")).and_then(|v| v.as_str())
+                        == Some("user") =>
+                {
+                    if let Some(t) = ts {
+                        explicit_turn_started_at = Some(t);
+                    }
+                }
                 "function_call" => {
                     let name = payload
                         .and_then(|p| p.get("name"))
@@ -1077,6 +1211,14 @@ fn classify_codex_rollout_tail(tail: &str) -> RolloutInfo {
             _ => {}
         }
     }
+
+    info.turn_started_at = explicit_turn_started_at.or_else(|| {
+        if saw_earlier_turn || reached_file_start {
+            current_turn_first_ts
+        } else {
+            None
+        }
+    });
     info
 }
 
@@ -1435,7 +1577,7 @@ mod tests {
 {"timestamp":"2027-01-01T04:05:00Z","type":"event_msg","payload":{"type":"task_started"}}
 {"timestamp":"2027-01-01T04:06:30Z","type":"event_msg","payload":{"type":"token_count"}}
 "#;
-        let info = classify_codex_rollout_tail(running);
+        let info = classify_codex_rollout_tail(running, true);
         assert_eq!(info.state, RolloutState::Running);
         assert_eq!(
             info.turn_started_at,
@@ -1451,7 +1593,7 @@ mod tests {
 {"type":"event_msg","payload":{"type":"exec_approval_request"}}
 "#;
         assert_eq!(
-            classify_codex_rollout_tail(waiting).state,
+            classify_codex_rollout_tail(waiting, true).state,
             RolloutState::WaitingApproval
         );
 
@@ -1459,7 +1601,48 @@ mod tests {
 {"type":"event_msg","payload":{"type":"task_started"}}
 {"type":"event_msg","payload":{"type":"task_complete"}}
 "#;
-        assert_eq!(classify_codex_rollout_tail(idle).state, RolloutState::Idle);
+        assert_eq!(
+            classify_codex_rollout_tail(idle, true).state,
+            RolloutState::Idle
+        );
+
+        // Multi-turn rollout: turn_id fallback uses the latest turn's start, not an earlier turn.
+        let multi_turn = r#"
+{"timestamp":"2027-01-01T01:00:00Z","type":"event_msg","payload":{"type":"item_completed","turn_id":"turn-1"}}
+{"timestamp":"2027-01-01T05:10:00Z","type":"event_msg","payload":{"type":"item_completed","turn_id":"turn-2"}}
+{"timestamp":"2027-01-01T05:11:45Z","type":"event_msg","payload":{"type":"task_complete","turn_id":"turn-2"}}
+"#;
+        let multi = classify_codex_rollout_tail(multi_turn, false);
+        assert_eq!(multi.state, RolloutState::Idle);
+        assert_eq!(
+            multi.turn_started_at,
+            parse_rfc3339_to_epoch("2027-01-01T05:10:00Z")
+        );
+        assert_eq!(
+            multi.last_event_at,
+            parse_rfc3339_to_epoch("2027-01-01T05:11:45Z")
+        );
+    }
+
+    #[test]
+    fn extracts_antigravity_latest_explicit_turn_duration() {
+        let transcript = r#"
+{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","created_at":"2027-01-01T05:00:00Z","content":"first msg"}
+{"step_index":50,"source":"MODEL","type":"PLANNER_RESPONSE","created_at":"2027-01-01T05:05:00Z"}
+{"step_index":80,"source":"USER_EXPLICIT","type":"USER_INPUT","created_at":"2027-01-01T10:30:00Z","content":"second msg"}
+{"step_index":81,"source":"SYSTEM","type":"USER_INPUT","created_at":"2027-01-01T10:30:20Z","content":"<SYSTEM_MESSAGE>task done</SYSTEM_MESSAGE>"}
+{"step_index":82,"source":"MODEL","type":"PLANNER_RESPONSE","created_at":"2027-01-01T10:31:15Z"}
+"#;
+        let info = parse_antigravity_transcript_tail(transcript);
+        assert!(!info.waiting);
+        assert_eq!(
+            info.turn_started_at,
+            parse_rfc3339_to_epoch("2027-01-01T10:30:00Z")
+        );
+        assert_eq!(
+            info.last_event_at,
+            parse_rfc3339_to_epoch("2027-01-01T10:31:15Z")
+        );
     }
 
     #[test]
