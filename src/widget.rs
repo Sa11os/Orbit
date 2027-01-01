@@ -1380,10 +1380,17 @@ impl Orbit {
                     .flex_shrink_0()
                     .flex()
                     .items_center()
-                    .gap(px(5.0))
+                    .gap(px(8.0))
                     .text_color(p.ink_3)
-                    .child(div().size(px(6.0)).rounded_full().bg(p.accent))
-                    .child(format!("同步 {}", self.snapshot.updated_at_label)),
+                    .child(format!("v{}", env!("CARGO_PKG_VERSION")))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(5.0))
+                            .child(div().size(px(6.0)).rounded_full().bg(p.accent))
+                            .child(format!("同步 {}", self.snapshot.updated_at_label)),
+                    ),
             )
             .into_any_element()
     }

@@ -60,9 +60,27 @@ Orbit 会自动监听该 UTF-8 JSON 文件的保存变更并实时刷新列表�
 - `status` 可选 `running`（进行中）或 `waiting`（待确认）。
 - `url` 支持 `https://`、`codex://` 或 `antigravity://` 链接；也可通过 `thread_id` / `conversation_id`（可选 `host_id`）直接指向原生应用会话。
 
+## 打包与发布
+
+- **本地构建安装包与便携版**（需已安装 Inno Setup 6，未安装时自动跳过 `.exe` 安装包仅生成便携 ZIP）：
+
+```powershell
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\packaging\Build.ps1
+```
+
+  构建产物统一输出至 `dist/`（已忽略提交）：
+  - `dist/releases/v<version>/Orbit-Setup-<version>-x64.exe`（Windows x64 图形化安装向导，支持中英文双语、可选桌面快捷方式与开机自启）
+  - `dist/releases/v<version>/Orbit-<version>-win-x64.zip`（解压即用的绿色便携包）
+  - `dist/releases/v<version>/SHA256SUMS.txt`（SHA-256 校验清单）
+  - `dist/latest/`（仅保留最新版本的安装包与校验文件）
+
+- **GitHub Actions 自动构建发布**：
+  - 遵循语义化版本（SemVer），版本号以 `Cargo.toml` 为唯一真相源，发版规范见 [AGENTS.md](AGENTS.md) 与 [CHANGELOG.md](CHANGELOG.md)。
+  - 推送与 `Cargo.toml` 一致的附注标签（如 `git tag -a v0.1.0 -m "Orbit v0.1.0" && git push origin master v0.1.0`），将自动触发 [.github/workflows/release.yml](.github/workflows/release.yml) 在 `windows-latest` 上执行格式检查、单元测试、打包并发布 GitHub Release。
+
 ## 开发检查
 
 ```powershell
-cargo fmt --check
+cargo fmt --all -- --check
 cargo test --locked
 ```
